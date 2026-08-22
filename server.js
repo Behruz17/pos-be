@@ -395,7 +395,9 @@ app.get('/api/products', authMiddleware, async (req, res) => {
       + `COALESCE(last_sale.last_unit_price, 0) as last_unit_price, `
       + `COALESCE(total_stock.total_quantity, 0) as total_stock, `
       + `COALESCE(prices.purchase_cost, 0) as purchase_cost, `
-      + `COALESCE(prices.selling_price, 0) as selling_price `
+      + `COALESCE(prices.selling_price, 0) as selling_price, `
+      + `COALESCE(sup.currency, 'somoni') as currency, `
+      + `sup.id as last_supplier_id, sup.name as last_supplier_name `
       + `FROM products p `
       + `LEFT JOIN (`
       + `SELECT si.product_id, si.unit_price as last_unit_price, `
@@ -409,11 +411,12 @@ app.get('/api/products', authMiddleware, async (req, res) => {
       + `GROUP BY product_id `
       + `) total_stock ON p.id = total_stock.product_id `
       + `LEFT JOIN (`
-      + `SELECT sri.product_id, sri.purchase_cost, sri.selling_price, `
+      + `SELECT sri.product_id, sri.purchase_cost, sri.selling_price, sr.supplier_id, `
       + `ROW_NUMBER() OVER (PARTITION BY sri.product_id ORDER BY sr.created_at DESC) as rn `
       + `FROM stock_receipt_items sri `
       + `JOIN stock_receipts sr ON sri.receipt_id = sr.id `
       + `) prices ON p.id = prices.product_id AND prices.rn = 1 `
+      + `LEFT JOIN suppliers sup ON prices.supplier_id = sup.id `
       + `ORDER BY p.created_at DESC`
     );
     res.json(rows);
@@ -4262,14 +4265,16 @@ app.get('/api/stores/financial-summary', authMiddleware, async (req, res) => {
        GROUP BY store_id`
     );
 
-    // Get retail debt balances per store by linking retail_operations to sales (when sale_id exists)
+    // Get retail debt balances per store by linking retail_operations to their debtor's store
+    // (mirrors the calculation in GET /api/stores/:id/financial-summary — must include operations
+    // with no sale_id, since debt payments are usually not linked to a specific sale)
     const [retailDebtsResult] = await db.execute(
-      `SELECT s.store_id, COALESCE(SUM(CASE WHEN ro.type = 'DEBT' THEN ro.amount ELSE 0 END) -
+      `SELECT rd.store_id, COALESCE(SUM(CASE WHEN ro.type = 'DEBT' THEN ro.amount ELSE 0 END) -
                                  SUM(CASE WHEN ro.type IN ('PAYMENT','RETURN') THEN ro.amount ELSE 0 END), 0) as retail_debt_balance
        FROM retail_operations ro
-       JOIN sales s ON ro.sale_id = s.id
-       WHERE s.store_id IS NOT NULL
-       GROUP BY s.store_id`
+       JOIN retail_debtors rd ON ro.retail_debtor_id = rd.id
+       WHERE rd.store_id IS NOT NULL
+       GROUP BY rd.store_id`
     );
 
     // Get reseller sales and payments per store from reseller_operations
