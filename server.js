@@ -396,7 +396,10 @@ app.get('/api/products', authMiddleware, async (req, res) => {
       + `COALESCE(total_stock.total_quantity, 0) as total_stock, `
       + `COALESCE(prices.purchase_cost, 0) as purchase_cost, `
       + `COALESCE(prices.selling_price, 0) as selling_price, `
-      + `COALESCE(sup.currency, 'somoni') as currency, `
+      // Priority: supplier's currency (source of truth) -> manual override on the product
+      // (only meaningful when there is no supplier) -> 'yuan' fallback for products
+      // without a supplier (previously incorrectly defaulted to 'somoni').
+      + `COALESCE(sup.currency, p.currency, 'yuan') as currency, `
       + `sup.id as last_supplier_id, sup.name as last_supplier_name `
       + `FROM products p `
       + `LEFT JOIN (`
@@ -491,6 +494,42 @@ app.put('/api/products/:id', upload.single('image'), authMiddleware, async (req,
     if (error.code === 'ER_DUP_ENTRY') {
       return res.status(400).json({ error: 'Product code must be unique' });
     }
+    res.status(500).json({ error: 'Server error' });
+  }
+});
+
+// PATCH /api/products/:id/currency
+app.patch('/api/products/:id/currency', authMiddleware, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { currency } = req.body;
+
+    if (!['yuan', 'dollar', 'somoni'].includes(currency)) {
+      return res.status(400).json({ error: 'Invalid currency. Must be yuan, dollar, or somoni' });
+    }
+
+    // Currency is only manually editable for products with no supplier — once a supplier
+    // is attached (via a stock receipt), the supplier's currency is always the source of truth.
+    const [supplierRows] = await db.execute(
+      `SELECT sr.supplier_id FROM stock_receipt_items sri `
+      + `JOIN stock_receipts sr ON sri.receipt_id = sr.id `
+      + `WHERE sri.product_id = ? AND sr.supplier_id IS NOT NULL LIMIT 1`,
+      [id]
+    );
+
+    if (supplierRows.length > 0) {
+      return res.status(400).json({ error: 'У товара есть поставщик — валюта определяется поставщиком и не может быть изменена вручную' });
+    }
+
+    const [result] = await db.execute('UPDATE products SET currency = ? WHERE id = ?', [currency, id]);
+
+    if (result.affectedRows === 0) {
+      return res.status(404).json({ error: 'Product not found' });
+    }
+
+    res.json({ id: Number(id), currency, message: 'Currency updated successfully' });
+  } catch (error) {
+    console.error('Update product currency error:', error);
     res.status(500).json({ error: 'Server error' });
   }
 });
