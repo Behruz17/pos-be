@@ -49,12 +49,12 @@ app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
 // Function to get the default warehouse ID
 const getDefaultWarehouseId = async (conn) => {
   const [rows] = await conn.execute(
-    'SELECT id FROM warehouses WHERE is_default = 1 ORDER BY id LIMIT 1'
+    'SELECT id FROM warehouses WHERE is_default = 1 AND is_active = 1 ORDER BY id LIMIT 1'
   );
   if (rows.length > 0) return rows[0].id;
 
   const [firstWarehouse] = await conn.execute(
-    'SELECT id FROM warehouses ORDER BY id LIMIT 1'
+    'SELECT id FROM warehouses WHERE is_active = 1 ORDER BY id LIMIT 1'
   );
   if (firstWarehouse.length > 0) {
     await conn.execute('UPDATE warehouses SET is_default = 1 WHERE id = ?', [firstWarehouse[0].id]);
@@ -83,8 +83,8 @@ app.post('/api/auth/login', async (req, res) => {
       return res.status(400).json({ error: 'Login and password are required' });
     }
 
-    // Find user by login
-    const [users] = await db.execute('SELECT id, login, name, role, password_hash FROM users WHERE login = ?', [login]);
+    // Find active user by login (deleted users, status = 0, cannot log in)
+    const [users] = await db.execute('SELECT id, login, name, role, password_hash FROM users WHERE login = ? AND status = 1', [login]);
 
     if (users.length === 0) {
       return res.status(401).json({ error: 'Invalid login or password' });
@@ -187,10 +187,15 @@ app.post('/api/auth/register', authMiddleware, async (req, res) => {
     }
 
     // Check if user already exists
-    const [existingUsers] = await db.execute('SELECT id FROM users WHERE login = ?', [login]);
+    // (login is unique across all users, including deleted ones)
+    const [existingUsers] = await db.execute('SELECT id, status FROM users WHERE login = ?', [login]);
 
     if (existingUsers.length > 0) {
-      return res.status(400).json({ error: 'User with this login already exists' });
+      return res.status(400).json({
+        error: existingUsers[0].status === 1
+          ? 'User with this login already exists'
+          : 'User with this login was deleted earlier. Choose another login'
+      });
     }
 
     // Hash password
@@ -226,7 +231,7 @@ app.get('/api/users', authMiddleware, async (req, res) => {
       return res.status(403).json({ error: 'Only administrators can view user list' });
     }
 
-    const [rows] = await db.execute('SELECT id, login, name, role, store_id, created_at FROM users ORDER BY created_at DESC');
+    const [rows] = await db.execute('SELECT id, login, name, role, store_id, created_at FROM users WHERE status = 1 ORDER BY created_at DESC');
 
     res.json(rows);
   } catch (error) {
@@ -245,7 +250,7 @@ app.get('/api/users/:id', authMiddleware, async (req, res) => {
 
     const { id } = req.params;
 
-    const [rows] = await db.execute('SELECT id, login, name, role, created_at FROM users WHERE id = ?', [id]);
+    const [rows] = await db.execute('SELECT id, login, name, role, created_at FROM users WHERE id = ? AND status = 1', [id]);
 
     if (rows.length === 0) {
       return res.status(404).json({ error: 'User not found' });
@@ -275,7 +280,7 @@ app.put('/api/users/:id', authMiddleware, async (req, res) => {
     }
 
     const [result] = await db.execute(
-      'UPDATE users SET login = ?, name = ?, role = ? WHERE id = ?',
+      'UPDATE users SET login = ?, name = ?, role = ? WHERE id = ? AND status = 1',
       [login, name || null, role, id]
     );
 
@@ -310,11 +315,15 @@ app.delete('/api/users/:id', authMiddleware, async (req, res) => {
       return res.status(400).json({ error: 'Administrators cannot delete themselves' });
     }
 
-    const [result] = await db.execute('DELETE FROM users WHERE id = ?', [id]);
+    // Soft delete: keep the user's sales, returns, receipts and stock history
+    const [result] = await db.execute('UPDATE users SET status = 0 WHERE id = ? AND status = 1', [id]);
 
     if (result.affectedRows === 0) {
       return res.status(404).json({ error: 'User not found' });
     }
+
+    // Revoke access immediately (tokens do not expire on their own)
+    await db.execute('DELETE FROM tokens WHERE user_id = ?', [id]);
 
     res.json({ message: 'User deleted successfully' });
   } catch (error) {
@@ -353,13 +362,18 @@ app.post('/api/products', upload.single('image'), authMiddleware, async (req, re
 
     // Check if product_code already exists (only if product_code is provided)
     if (product_code) {
+      // (code is unique across all products, including deleted ones)
       const [existingProduct] = await db.execute(
-        'SELECT id FROM products WHERE product_code = ?',
+        'SELECT id, status FROM products WHERE product_code = ?',
         [product_code]
       );
 
       if (existingProduct.length > 0) {
-        return res.status(400).json({ error: 'Product code must be unique' });
+        return res.status(400).json({
+          error: existingProduct[0].status === 1
+            ? 'Product code must be unique'
+            : 'Product code belongs to a deleted product. Choose another code'
+        });
       }
     }
 
@@ -420,6 +434,7 @@ app.get('/api/products', authMiddleware, async (req, res) => {
       + `JOIN stock_receipts sr ON sri.receipt_id = sr.id `
       + `) prices ON p.id = prices.product_id AND prices.rn = 1 `
       + `LEFT JOIN suppliers sup ON prices.supplier_id = sup.id `
+      + `WHERE p.status = 1 `
       + `ORDER BY p.created_at DESC`
     );
     res.json(rows);
@@ -476,7 +491,7 @@ app.put('/api/products/:id', upload.single('image'), authMiddleware, async (req,
       queryParams = [name, manufacturer || null, product_code || null, image, id];
     }
 
-    const [result] = await db.execute(updateQuery + ' WHERE id = ?', queryParams);
+    const [result] = await db.execute(updateQuery + ' WHERE id = ? AND status = 1', queryParams);
 
     if (result.affectedRows === 0) {
       return res.status(404).json({ error: 'Product not found' });
@@ -540,14 +555,17 @@ app.delete('/api/products/:id', authMiddleware, async (req, res) => {
     const { id } = req.params;
 
     // Check if product exists
-    const [existingProduct] = await db.execute('SELECT id FROM products WHERE id = ?', [id]);
+    const [existingProduct] = await db.execute('SELECT id FROM products WHERE id = ? AND status = 1', [id]);
 
     if (existingProduct.length === 0) {
       return res.status(404).json({ error: 'Product not found' });
     }
 
-    // Check if product is used in any warehouse stock
-    const [stockCheck] = await db.execute('SELECT COUNT(*) as count FROM warehouse_stock WHERE product_id = ?', [id]);
+    // A product that still has stock cannot be deleted (its stock would stay in totals but be hidden)
+    const [stockCheck] = await db.execute(
+      'SELECT COUNT(*) as count FROM warehouse_stock WHERE product_id = ? AND (total_pieces > 0 OR weight_kg > 0 OR volume_cbm > 0)',
+      [id]
+    );
 
     if (stockCheck[0].count > 0) {
       return res.status(400).json({
@@ -555,35 +573,8 @@ app.delete('/api/products/:id', authMiddleware, async (req, res) => {
       });
     }
 
-    // Check if product is used in any stock receipt items
-    const [receiptCheck] = await db.execute('SELECT COUNT(*) as count FROM stock_receipt_items WHERE product_id = ?', [id]);
-
-    if (receiptCheck[0].count > 0) {
-      return res.status(400).json({
-        error: 'Cannot delete product that has been used in inventory receipts.'
-      });
-    }
-
-    // Check if product is used in any sale items
-    const [saleCheck] = await db.execute('SELECT COUNT(*) as count FROM sale_items WHERE product_id = ?', [id]);
-
-    if (saleCheck[0].count > 0) {
-      return res.status(400).json({
-        error: 'Cannot delete product that has been sold.'
-      });
-    }
-
-    // Check if product is used in any return items
-    const [returnCheck] = await db.execute('SELECT COUNT(*) as count FROM return_items WHERE product_id = ?', [id]);
-
-    if (returnCheck[0].count > 0) {
-      return res.status(400).json({
-        error: 'Cannot delete product that has been returned.'
-      });
-    }
-
-    // Delete the product
-    await db.execute('DELETE FROM products WHERE id = ?', [id]);
+    // Soft delete: receipts, sales and returns that include this product stay intact
+    await db.execute('UPDATE products SET status = 0 WHERE id = ?', [id]);
 
     res.json({
       message: 'Product deleted successfully'
@@ -615,7 +606,7 @@ app.get('/api/products/missing', authMiddleware, async (req, res) => {
          JOIN stock_receipts sr ON sri.receipt_id = sr.id
          WHERE sr.supplier_id IS NOT NULL
        ) last_supplier ON p.id = last_supplier.product_id AND last_supplier.rn = 1
-       WHERE COALESCE(total_stock.total_quantity, 0) < p.notification_threshold
+       WHERE p.status = 1 AND COALESCE(total_stock.total_quantity, 0) < p.notification_threshold
        ORDER BY p.name`
     );
 
@@ -654,7 +645,7 @@ app.post('/api/warehouses', authMiddleware, async (req, res) => {
 // GET /api/warehouses
 app.get('/api/warehouses', authMiddleware, async (req, res) => {
   try {
-    const [rows] = await db.execute('SELECT id, name FROM warehouses ORDER BY id');
+    const [rows] = await db.execute('SELECT id, name FROM warehouses WHERE is_active = 1 ORDER BY id');
     res.json(rows);
   } catch (error) {
     console.error('Get warehouses error:', error);
@@ -674,7 +665,7 @@ app.put('/api/warehouses/:id', authMiddleware, async (req, res) => {
     }
 
     // Check if warehouse exists
-    const [existingWarehouse] = await db.execute('SELECT id FROM warehouses WHERE id = ?', [id]);
+    const [existingWarehouse] = await db.execute('SELECT id FROM warehouses WHERE id = ? AND is_active = 1', [id]);
 
     if (existingWarehouse.length === 0) {
       return res.status(404).json({ error: 'Warehouse not found' });
@@ -753,7 +744,7 @@ app.post('/api/suppliers', authMiddleware, async (req, res) => {
     }
 
     // Validate that warehouse exists
-    const [warehouse] = await db.execute('SELECT id FROM warehouses WHERE id = ?', [warehouse_id]);
+    const [warehouse] = await db.execute('SELECT id FROM warehouses WHERE id = ? AND is_active = 1', [warehouse_id]);
     if (warehouse.length === 0) {
       return res.status(400).json({ error: 'Warehouse not found' });
     }
@@ -834,7 +825,7 @@ app.put('/api/suppliers/:id', authMiddleware, async (req, res) => {
     }
 
     // Validate that warehouse exists
-    const [warehouse] = await db.execute('SELECT id FROM warehouses WHERE id = ?', [warehouse_id]);
+    const [warehouse] = await db.execute('SELECT id FROM warehouses WHERE id = ? AND is_active = 1', [warehouse_id]);
     if (warehouse.length === 0) {
       return res.status(400).json({ error: 'Warehouse not found' });
     }
@@ -894,7 +885,7 @@ app.post('/api/suppliers/:id/payment', authMiddleware, async (req, res) => {
     // Validate warehouse if provided
     let warehouseId = null;
     if (warehouse_id) {
-      const [warehouse] = await db.execute('SELECT id FROM warehouses WHERE id = ?', [warehouse_id]);
+      const [warehouse] = await db.execute('SELECT id FROM warehouses WHERE id = ? AND is_active = 1', [warehouse_id]);
       if (warehouse.length === 0) {
         return res.status(400).json({ error: 'Warehouse not found' });
       }
@@ -954,14 +945,17 @@ app.delete('/api/warehouses/:id', authMiddleware, async (req, res) => {
     const { id } = req.params;
 
     // Check if warehouse exists
-    const [existingWarehouse] = await db.execute('SELECT id FROM warehouses WHERE id = ?', [id]);
+    const [existingWarehouse] = await db.execute('SELECT id FROM warehouses WHERE id = ? AND is_active = 1', [id]);
 
     if (existingWarehouse.length === 0) {
       return res.status(404).json({ error: 'Warehouse not found' });
     }
 
-    // Check if warehouse has any stock
-    const [stockCheck] = await db.execute('SELECT COUNT(*) as count FROM warehouse_stock WHERE warehouse_id = ?', [id]);
+    // Check if warehouse has any real stock (rows with zero quantity do not count)
+    const [stockCheck] = await db.execute(
+      'SELECT COUNT(*) as count FROM warehouse_stock WHERE warehouse_id = ? AND (total_pieces > 0 OR weight_kg > 0 OR volume_cbm > 0)',
+      [id]
+    );
 
     if (stockCheck[0].count > 0) {
       return res.status(400).json({
@@ -969,8 +963,17 @@ app.delete('/api/warehouses/:id', authMiddleware, async (req, res) => {
       });
     }
 
-    // Delete the warehouse
-    await db.execute('DELETE FROM warehouses WHERE id = ?', [id]);
+    // Active stores sell from this warehouse, so it cannot disappear from under them
+    const [storeCheck] = await db.execute('SELECT COUNT(*) as count FROM stores WHERE warehouse_id = ? AND is_active = 1', [id]);
+
+    if (storeCheck[0].count > 0) {
+      return res.status(400).json({
+        error: 'Cannot delete warehouse that is assigned to an active store. Please reassign or delete the store first.'
+      });
+    }
+
+    // Soft delete: receipts, stock history, sales and drivers of this warehouse stay intact
+    await db.execute('UPDATE warehouses SET is_active = 0, is_default = 0 WHERE id = ?', [id]);
 
     res.json({
       message: 'Warehouse deleted successfully'
@@ -994,7 +997,7 @@ app.post('/api/stores', authMiddleware, async (req, res) => {
     }
 
     // Check if warehouse exists
-    const [warehouse] = await db.execute('SELECT id FROM warehouses WHERE id = ?', [warehouse_id]);
+    const [warehouse] = await db.execute('SELECT id FROM warehouses WHERE id = ? AND is_active = 1', [warehouse_id]);
     if (warehouse.length === 0) {
       return res.status(400).json({ error: 'Warehouse not found' });
     }
@@ -1052,7 +1055,7 @@ app.put('/api/stores/:id', authMiddleware, async (req, res) => {
     }
 
     // Check if warehouse exists
-    const [warehouse] = await db.execute('SELECT id FROM warehouses WHERE id = ?', [warehouse_id]);
+    const [warehouse] = await db.execute('SELECT id FROM warehouses WHERE id = ? AND is_active = 1', [warehouse_id]);
     if (warehouse.length === 0) {
       return res.status(400).json({ error: 'Warehouse not found' });
     }
@@ -1114,7 +1117,7 @@ app.get('/api/warehouses/:id/products', authMiddleware, async (req, res) => {
     const { id } = req.params;
 
     // Verify warehouse exists
-    const [warehouse] = await db.execute('SELECT id, name FROM warehouses WHERE id = ?', [id]);
+    const [warehouse] = await db.execute('SELECT id, name FROM warehouses WHERE id = ? AND is_active = 1', [id]);
     if (warehouse.length === 0) {
       return res.status(404).json({ error: 'Warehouse not found' });
     }
@@ -1133,7 +1136,7 @@ app.get('/api/warehouses/:id/products', authMiddleware, async (req, res) => {
         FROM stock_receipt_items sri
         JOIN stock_receipts sr ON sri.receipt_id = sr.id
       ) prices ON ws.product_id = prices.product_id AND prices.rn = 1
-      WHERE ws.warehouse_id = ?
+      WHERE ws.warehouse_id = ? AND p.status = 1
       ORDER BY p.name`,
       [id]
     );
@@ -1154,7 +1157,7 @@ app.get('/api/warehouses/:warehouseId/products/:productId', authMiddleware, asyn
     const { warehouseId, productId } = req.params;
 
     // Verify warehouse exists
-    const [warehouse] = await db.execute('SELECT id, name FROM warehouses WHERE id = ?', [warehouseId]);
+    const [warehouse] = await db.execute('SELECT id, name FROM warehouses WHERE id = ? AND is_active = 1', [warehouseId]);
     if (warehouse.length === 0) {
       return res.status(404).json({ error: 'Warehouse not found' });
     }
@@ -1224,6 +1227,18 @@ app.post('/api/inventory/receipt', authMiddleware, async (req, res) => {
       if (item.product_id == null || item.boxes_qty == null || item.pieces_per_box == null || item.loose_pieces == null || item.amount == null) {
         return res.status(400).json({ error: 'Each item must have product_id, boxes_qty, pieces_per_box, loose_pieces, amount' });
       }
+    }
+
+    // Validate that warehouse and all products are active (not soft-deleted)
+    const [activeWarehouse] = await db.execute('SELECT id FROM warehouses WHERE id = ? AND is_active = 1', [warehouse_id]);
+    if (activeWarehouse.length === 0) {
+      return res.status(400).json({ error: 'Warehouse not found' });
+    }
+
+    const receiptProductIds = [...new Set(items.map((item) => Number(item.product_id)))];
+    const [activeProducts] = await db.query('SELECT id FROM products WHERE id IN (?) AND status = 1', [receiptProductIds]);
+    if (activeProducts.length !== receiptProductIds.length) {
+      return res.status(400).json({ error: 'One or more products not found or deleted' });
     }
 
     // Start transaction
@@ -1517,7 +1532,7 @@ app.get('/api/warehouses/:warehouseId/suppliers', authMiddleware, async (req, re
     const { warehouseId } = req.params;
 
     // Verify warehouse exists
-    const [warehouse] = await db.execute('SELECT id, name FROM warehouses WHERE id = ?', [warehouseId]);
+    const [warehouse] = await db.execute('SELECT id, name FROM warehouses WHERE id = ? AND is_active = 1', [warehouseId]);
     if (warehouse.length === 0) {
       return res.status(404).json({ error: 'Warehouse not found' });
     }
@@ -1638,6 +1653,7 @@ app.get('/api/warehouse/stock', authMiddleware, async (req, res) => {
        FROM warehouse_stock ws
        JOIN warehouses w ON ws.warehouse_id = w.id
        JOIN products p ON ws.product_id = p.id
+       WHERE p.status = 1 AND w.is_active = 1
        ORDER BY w.name, p.name`
     );
 
@@ -1747,6 +1763,13 @@ app.post('/api/warehouse/stock/move', authMiddleware, async (req, res) => {
 
     if (invalidItem) {
       return res.status(400).json({ error: 'Each item must have valid product_id and positive total_pieces' });
+    }
+
+    // Both warehouses must be active (not soft-deleted)
+    const moveWarehouseIds = [...new Set([Number(from_warehouse_id), Number(to_warehouse_id)])];
+    const [activeMoveWarehouses] = await db.query('SELECT id FROM warehouses WHERE id IN (?) AND is_active = 1', [moveWarehouseIds]);
+    if (activeMoveWarehouses.length !== moveWarehouseIds.length) {
+      return res.status(400).json({ error: 'Warehouse not found' });
     }
 
     // Start transaction
@@ -1995,10 +2018,10 @@ app.get('/api/customers', authMiddleware, authorizeStoreAccess(true), async (req
 
     if (req.user.role === 'ADMIN') {
       // Admins see all customers
-      query = 'SELECT id, full_name, phone, city, store_id, balance, created_at, updated_at FROM customers ORDER BY created_at DESC';
+      query = 'SELECT id, full_name, phone, city, store_id, balance, created_at, updated_at FROM customers WHERE status = 1 ORDER BY created_at DESC';
     } else {
       // Regular users see only customers from their store
-      query = 'SELECT id, full_name, phone, city, store_id, balance, created_at, updated_at FROM customers WHERE store_id = ? ORDER BY created_at DESC';
+      query = 'SELECT id, full_name, phone, city, store_id, balance, created_at, updated_at FROM customers WHERE store_id = ? AND status = 1 ORDER BY created_at DESC';
       params = [req.userStoreId];
     }
 
@@ -2015,7 +2038,7 @@ app.get('/api/customers/:id', authMiddleware, async (req, res) => {
   try {
     const { id } = req.params;
 
-    const [rows] = await db.execute('SELECT id, full_name, phone, city, store_id, balance, created_at, updated_at FROM customers WHERE id = ?', [id]);
+    const [rows] = await db.execute('SELECT id, full_name, phone, city, store_id, balance, created_at, updated_at FROM customers WHERE id = ? AND status = 1', [id]);
 
     if (rows.length === 0) {
       return res.status(404).json({ error: 'Customer not found' });
@@ -2049,7 +2072,7 @@ app.put('/api/customers/:id', authMiddleware, async (req, res) => {
     }
 
     const [result] = await db.execute(
-      'UPDATE customers SET full_name = ?, phone = ?, city = ?, store_id = ? WHERE id = ?',
+      'UPDATE customers SET full_name = ?, phone = ?, city = ?, store_id = ? WHERE id = ? AND status = 1',
       [full_name, phone || null, city || null, store_id || null, id]
     );
 
@@ -2084,7 +2107,7 @@ app.get('/api/stores/:storeId/customers', authMiddleware, async (req, res) => {
     const [customers] = await db.execute(
       `SELECT c.id, c.full_name, c.phone, c.city, c.store_id, c.balance, c.created_at, c.updated_at
        FROM customers c
-       WHERE c.store_id = ?
+       WHERE c.store_id = ? AND c.status = 1
        ORDER BY c.full_name`,
       [storeId]
     );
@@ -2147,11 +2170,21 @@ app.delete('/api/customers/:id', authMiddleware, async (req, res) => {
   try {
     const { id } = req.params;
 
-    const [result] = await db.execute('DELETE FROM customers WHERE id = ?', [id]);
+    const [existingCustomer] = await db.execute('SELECT id, balance FROM customers WHERE id = ? AND status = 1', [id]);
 
-    if (result.affectedRows === 0) {
+    if (existingCustomer.length === 0) {
       return res.status(404).json({ error: 'Customer not found' });
     }
+
+    // A customer with an outstanding balance (debt or prepayment) cannot be deleted
+    if (parseFloat(existingCustomer[0].balance) !== 0) {
+      return res.status(400).json({
+        error: 'Cannot delete customer with a non-zero balance. Settle the balance first.'
+      });
+    }
+
+    // Soft delete: sales, returns and balance history of this customer stay intact
+    await db.execute('UPDATE customers SET status = 0 WHERE id = ?', [id]);
 
     res.json({ message: 'Customer deleted successfully' });
   } catch (error) {
@@ -2168,7 +2201,7 @@ app.get('/api/customers/:id/details', authMiddleware, async (req, res) => {
 
     // Get customer info
     const [customerRows] = await db.execute(
-      'SELECT id, full_name, phone, city, balance, created_at, updated_at FROM customers WHERE id = ?',
+      'SELECT id, full_name, phone, city, balance, created_at, updated_at FROM customers WHERE id = ? AND status = 1',
       [id]
     );
 
@@ -2284,7 +2317,7 @@ app.post('/api/customers/:id/payment', authMiddleware, async (req, res) => {
     }
 
     // Validate customer exists
-    const [customer] = await db.execute('SELECT id, balance, full_name FROM customers WHERE id = ?', [id]);
+    const [customer] = await db.execute('SELECT id, balance, full_name FROM customers WHERE id = ? AND status = 1', [id]);
     if (customer.length === 0) {
       return res.status(404).json({ error: 'Customer not found' });
     }
@@ -2858,7 +2891,7 @@ app.post('/api/customers/:id/update-balance', authMiddleware, async (req, res) =
     }
 
     // Get current balance
-    const [currentCustomer] = await db.execute('SELECT balance FROM customers WHERE id = ?', [id]);
+    const [currentCustomer] = await db.execute('SELECT balance FROM customers WHERE id = ? AND status = 1', [id]);
 
     if (currentCustomer.length === 0) {
       return res.status(404).json({ error: 'Customer not found' });
@@ -3056,6 +3089,14 @@ app.post('/api/sales', authMiddleware, async (req, res) => {
 
     const storeWarehouseId = store[0].warehouse_id;
 
+    // A registered customer must be active (not soft-deleted)
+    if (customer_id) {
+      const [activeCustomer] = await db.execute('SELECT id FROM customers WHERE id = ? AND status = 1', [customer_id]);
+      if (activeCustomer.length === 0) {
+        return res.status(400).json({ error: 'Customer not found' });
+      }
+    }
+
     // Handle retail customer logic
     let customerId = customer_id;
     let isRetailDebt = false;
@@ -3089,7 +3130,7 @@ app.post('/api/sales', authMiddleware, async (req, res) => {
 
         // Verify product exists before inserting sale item
         const [productCheck] = await connection.execute(
-          'SELECT id FROM products WHERE id = ?',
+          'SELECT id FROM products WHERE id = ? AND status = 1',
           [item.product_id]
         );
 
@@ -3415,7 +3456,7 @@ app.post('/api/returns/client', authMiddleware, async (req, res) => {
     const customerId = customer_id;
 
     // Validate that customer exists
-    const [customer] = await db.execute('SELECT id FROM customers WHERE id = ?', [customerId]);
+    const [customer] = await db.execute('SELECT id FROM customers WHERE id = ? AND status = 1', [customerId]);
     if (customer.length === 0) {
       return res.status(400).json({ error: 'Customer not found' });
     }
@@ -3942,7 +3983,7 @@ app.get('/api/expenses', authMiddleware, async (req, res) => {
 
     let query = 'SELECT e.id, e.amount, e.comment, e.expense_date, e.store_id, s.name as store_name, e.created_at, e.updated_at FROM expenses e LEFT JOIN stores s ON e.store_id = s.id';
     const params = [];
-    let conditions = [];
+    let conditions = ['e.status = 1'];
 
     // Add date filtering if month and/or year are provided
     if (month && year) {
@@ -3987,7 +4028,7 @@ app.get('/api/expenses/:id', authMiddleware, async (req, res) => {
     const { id } = req.params;
 
     const [rows] = await db.execute(
-      'SELECT e.id, e.amount, e.comment, e.expense_date, e.store_id, s.name as store_name, e.created_at, e.updated_at FROM expenses e LEFT JOIN stores s ON e.store_id = s.id WHERE e.id = ?',
+      'SELECT e.id, e.amount, e.comment, e.expense_date, e.store_id, s.name as store_name, e.created_at, e.updated_at FROM expenses e LEFT JOIN stores s ON e.store_id = s.id WHERE e.id = ? AND e.status = 1',
       [id]
     );
 
@@ -4061,7 +4102,7 @@ app.put('/api/expenses/:id', authMiddleware, async (req, res) => {
       queryParams.push(store_id);
     }
 
-    updateQuery += ', updated_at = CURRENT_TIMESTAMP WHERE id = ?';
+    updateQuery += ', updated_at = CURRENT_TIMESTAMP WHERE id = ? AND status = 1';
     queryParams.push(id);
 
     const [result] = await db.execute(updateQuery, queryParams);
@@ -4090,7 +4131,8 @@ app.delete('/api/expenses/:id', authMiddleware, async (req, res) => {
   try {
     const { id } = req.params;
 
-    const [result] = await db.execute('DELETE FROM expenses WHERE id = ?', [id]);
+    // Soft delete: excluded from lists and from financial summaries
+    const [result] = await db.execute('UPDATE expenses SET status = 0 WHERE id = ? AND status = 1', [id]);
 
     if (result.affectedRows === 0) {
       return res.status(404).json({ error: 'Expense not found' });
@@ -4159,8 +4201,8 @@ app.get('/api/stores/:id/financial-summary', authMiddleware, async (req, res) =>
     // Get customer debt balances (negative balances = what customers owe)
     const [customerDebtsResult] = await db.execute(
       `SELECT COALESCE(SUM(CASE WHEN balance < 0 THEN ABS(balance) ELSE 0 END), 0) as customer_debt_balance 
-       FROM customers 
-       WHERE store_id = ?`,
+       FROM customers
+       WHERE store_id = ? AND status = 1`,
       [storeId]
     );
 
@@ -4199,7 +4241,7 @@ app.get('/api/stores/:id/financial-summary', authMiddleware, async (req, res) =>
     const totalDebts = customerDebtBalance + retailDebtBalance;  // Customer + retail debts
 
     // Get total expenses - separate date filtering for expenses table
-    let expenseQuery = 'SELECT COALESCE(SUM(amount), 0) as total_expenses FROM expenses WHERE store_id = ?';
+    let expenseQuery = 'SELECT COALESCE(SUM(amount), 0) as total_expenses FROM expenses WHERE store_id = ? AND status = 1';
     let expenseParams = [storeId];
 
     if (month && year) {
@@ -4300,7 +4342,7 @@ app.get('/api/stores/financial-summary', authMiddleware, async (req, res) => {
     const [customerDebtsResult] = await db.execute(
       `SELECT store_id, COALESCE(SUM(CASE WHEN balance < 0 THEN ABS(balance) ELSE 0 END), 0) as customer_debt_balance
        FROM customers
-       WHERE store_id IS NOT NULL
+       WHERE store_id IS NOT NULL AND status = 1
        GROUP BY store_id`
     );
 
@@ -4328,7 +4370,7 @@ app.get('/api/stores/financial-summary', authMiddleware, async (req, res) => {
     // Get expense data for all stores
     let expenseQuery = `SELECT store_id, COALESCE(SUM(amount), 0) as total_expenses 
                        FROM expenses 
-                       WHERE store_id IS NOT NULL`;
+                       WHERE store_id IS NOT NULL AND status = 1`;
     let expenseParams = [];
 
     if (month && year) {
@@ -4960,7 +5002,7 @@ app.get('/api/warehouses/:warehouseId/delivery-drivers', authMiddleware, async (
     const { warehouseId } = req.params;
 
     // Verify warehouse exists
-    const [warehouse] = await db.execute('SELECT id, name FROM warehouses WHERE id = ?', [warehouseId]);
+    const [warehouse] = await db.execute('SELECT id, name FROM warehouses WHERE id = ? AND is_active = 1', [warehouseId]);
     if (warehouse.length === 0) {
       return res.status(404).json({ error: 'Warehouse not found' });
     }
@@ -4995,7 +5037,7 @@ app.post('/api/warehouses/:warehouseId/delivery-drivers', authMiddleware, async 
     }
 
     // Verify warehouse exists
-    const [warehouse] = await db.execute('SELECT id FROM warehouses WHERE id = ?', [warehouseId]);
+    const [warehouse] = await db.execute('SELECT id FROM warehouses WHERE id = ? AND is_active = 1', [warehouseId]);
     if (warehouse.length === 0) {
       return res.status(404).json({ error: 'Warehouse not found' });
     }

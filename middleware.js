@@ -18,7 +18,7 @@ const authMiddleware = async (req, res, next) => {
 
     const userId = rows[0].user_id;
     
-    const [userRows] = await db.execute('SELECT id, login, name, role, store_id FROM users WHERE id = ?', [userId]);
+    const [userRows] = await db.execute('SELECT id, login, name, role, store_id FROM users WHERE id = ? AND status = 1', [userId]);
     
     if (userRows.length === 0) {
       return res.status(401).json({ error: 'User not found' });
