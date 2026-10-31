@@ -66,6 +66,28 @@ const getDefaultWarehouseId = async (conn) => {
   return ins.insertId;
 };
 
+// Quantities may be fractional (e.g. 0.5 pcs), stored as DECIMAL(12,3) since migration 010
+const roundQty = (n) => Math.round(Number(n) * 1000) / 1000;
+const toQty = (v) => {
+  const n = roundQty(String(v ?? '').replace(',', '.'));
+  return Number.isFinite(n) ? n : 0;
+};
+
+// Driver balance = all delivery costs (RECEIPT) minus all payments to the driver
+const recalcDeliveryDriverBalance = async (conn, driverId) => {
+  const [rows] = await conn.execute(
+    `SELECT
+      COALESCE(SUM(CASE WHEN type = 'RECEIPT' THEN sum ELSE 0 END), 0) -
+      COALESCE(SUM(CASE WHEN type = 'PAYMENT' THEN sum ELSE 0 END), 0) as balance
+     FROM delivery_operations
+     WHERE delivery_driver_id = ?`,
+    [driverId]
+  );
+  const balance = parseFloat(rows[0].balance);
+  await conn.execute('UPDATE delivery_drivers SET balance = ? WHERE id = ?', [balance, driverId]);
+  return balance;
+};
+
 // Helper function to generate a random token
 const generateToken = () => {
   return crypto.randomBytes(32).toString('hex');
@@ -1199,9 +1221,22 @@ app.post('/api/inventory/receipt', authMiddleware, async (req, res) => {
   try {
     const { warehouse_id, supplier_id, delivery_driver_id, items } = req.body;
 
+    // Optional: delivery cost (рохкиро, USD) and exchange rates — all nullable
+    const toPositiveOrNull = (v) => {
+      const n = Number(v);
+      return Number.isFinite(n) && n > 0 ? n : null;
+    };
+    const delivery_cost = toPositiveOrNull(req.body.delivery_cost);
+    const rate_to_usd = toPositiveOrNull(req.body.rate_to_usd);
+    const usd_to_somoni = toPositiveOrNull(req.body.usd_to_somoni);
+
     // Validate required fields
     if (!warehouse_id || !items || !Array.isArray(items) || items.length === 0) {
       return res.status(400).json({ error: 'Warehouse ID and items array are required' });
+    }
+
+    if (delivery_cost && !delivery_driver_id) {
+      return res.status(400).json({ error: 'Для стоимости доставки нужно выбрать доставщика' });
     }
 
     // Validate that supplier exists and is active
@@ -1251,8 +1286,8 @@ app.post('/api/inventory/receipt', authMiddleware, async (req, res) => {
 
       // Create stock receipt (with delivery_driver_id if provided)
       const [receiptResult] = await connection.execute(
-        'INSERT INTO stock_receipts (warehouse_id, created_by, total_amount, supplier_id, delivery_driver_id) VALUES (?, ?, ?, ?, ?)',
-        [warehouse_id, req.user.id, total_amount, supplier_id || null, delivery_driver_id || null]
+        'INSERT INTO stock_receipts (warehouse_id, created_by, total_amount, supplier_id, delivery_driver_id, rate_to_usd, usd_to_somoni) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        [warehouse_id, req.user.id, total_amount, supplier_id || null, delivery_driver_id || null, rate_to_usd, usd_to_somoni]
       );
       const receiptId = receiptResult.insertId;
 
@@ -1263,7 +1298,7 @@ app.post('/api/inventory/receipt', authMiddleware, async (req, res) => {
 
         // Insert receipt item
         await connection.execute(
-          'INSERT INTO stock_receipt_items (receipt_id, product_id, boxes_qty, weight_kg, volume_cbm, amount, purchase_cost, selling_price, pieces_per_box, loose_pieces, total_pieces) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+          'INSERT INTO stock_receipt_items (receipt_id, product_id, boxes_qty, weight_kg, volume_cbm, amount, purchase_cost, landed_cost, selling_price, pieces_per_box, loose_pieces, total_pieces) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
           [
             receiptId,
             item.product_id,
@@ -1272,6 +1307,7 @@ app.post('/api/inventory/receipt', authMiddleware, async (req, res) => {
             item.volume_cbm || null,
             item.amount,
             item.purchase_cost,
+            toPositiveOrNull(item.landed_cost),
             item.selling_price || null,
             item.pieces_per_box,
             item.loose_pieces,
@@ -1355,12 +1391,19 @@ app.post('/api/inventory/receipt', authMiddleware, async (req, res) => {
         [supplier_id, warehouse_id, receiptId, total_amount, 'RECEIPT']
       );
 
-      // If delivery driver is specified, create a delivery_operations record with sum = 0
+      // If delivery driver is specified, create the delivery operation for this receipt.
+      // Delivery cost and rate entered in the receipt form are filled in right away
+      // (they can still be corrected later in the driver's operations modal).
       if (delivery_driver_id) {
+        const convertedSum = rate_to_usd ? total_amount / rate_to_usd : null;
         await connection.execute(
           'INSERT INTO delivery_operations (delivery_driver_id, stock_receipt_id, sum, currency, rate, converted_sum, type) VALUES (?, ?, ?, ?, ?, ?, ?)',
-          [delivery_driver_id, receiptId, 0.00, null, null, null, 'RECEIPT']
+          [delivery_driver_id, receiptId, delivery_cost || 0.00, null, rate_to_usd, convertedSum, 'RECEIPT']
         );
+
+        if (delivery_cost) {
+          await recalcDeliveryDriverBalance(connection, delivery_driver_id);
+        }
       }
 
       // Commit transaction
@@ -1566,7 +1609,8 @@ app.get('/api/inventory/receipt/:id', authMiddleware, async (req, res) => {
     // Get receipt header
     const [receiptRows] = await db.execute(
       `SELECT sr.id, sr.warehouse_id, w.name as warehouse_name, sr.supplier_id, s.name as supplier_name, sr.created_by, u.login as created_by_name,
-              sr.created_at, sr.total_amount
+              sr.created_at, sr.total_amount, sr.rate_to_usd, sr.usd_to_somoni, s.currency as supplier_currency,
+              (SELECT dop.sum FROM delivery_operations dop WHERE dop.stock_receipt_id = sr.id AND dop.type = 'RECEIPT' LIMIT 1) as delivery_cost
        FROM stock_receipts sr
        JOIN warehouses w ON sr.warehouse_id = w.id
        LEFT JOIN suppliers s ON sr.supplier_id = s.id
@@ -1582,7 +1626,7 @@ app.get('/api/inventory/receipt/:id', authMiddleware, async (req, res) => {
     // Get receipt items
     const [itemRows] = await db.execute(
       'SELECT sri.id, sri.product_id, p.name as product_name, p.manufacturer, p.image, p.product_code, sri.boxes_qty, sri.pieces_per_box, sri.loose_pieces, sri.total_pieces, '
-      + 'sri.weight_kg, sri.volume_cbm, sri.amount, sri.purchase_cost, sri.selling_price '
+      + 'sri.weight_kg, sri.volume_cbm, sri.amount, sri.purchase_cost, sri.landed_cost, sri.selling_price '
       + 'FROM stock_receipt_items sri '
       + 'JOIN products p ON sri.product_id = p.id '
       + 'WHERE sri.receipt_id = ?',
@@ -1746,7 +1790,7 @@ app.post('/api/warehouse/stock/move', authMiddleware, async (req, res) => {
 
     const normalizedItems = items.map((item) => ({
       product_id: item.product_id,
-      total_pieces: parseInt(item.total_pieces, 10),
+      total_pieces: toQty(item.total_pieces),
       weight_kg: parseFloat(item.weight_kg || 0),
       volume_cbm: parseFloat(item.volume_cbm || 0)
     }));
@@ -1815,7 +1859,7 @@ app.post('/api/warehouse/stock/move', authMiddleware, async (req, res) => {
         }
 
         // Update source warehouse (subtract stock)
-        const newFromTotalPieces = stock.current_total_pieces - qty;
+        const newFromTotalPieces = roundQty(stock.current_total_pieces - qty);
         const newFromWeight = Math.max(0, parseFloat(stock.current_weight || 0) - itemWeight);
         const newFromVolume = Math.max(0, parseFloat(stock.current_volume || 0) - itemVolume);
 
@@ -1847,7 +1891,7 @@ app.post('/api/warehouse/stock/move', authMiddleware, async (req, res) => {
 
         if (toStock.length > 0) {
           // Update existing stock in destination
-          const newToTotalPieces = toStock[0].current_total_pieces + qty;
+          const newToTotalPieces = roundQty(toStock[0].current_total_pieces + qty);
           const newToWeight = parseFloat(toStock[0].current_weight || 0) + itemWeight;
           const newToVolume = parseFloat(toStock[0].current_volume || 0) + itemVolume;
 
@@ -2937,7 +2981,7 @@ app.post('/api/sales/drafts', authMiddleware, async (req, res) => {
     }
 
     // Calculate total amount
-    const total_amount = items.reduce((sum, item) => sum + (parseFloat(item.unit_price) * parseInt(item.quantity)), 0);
+    const total_amount = items.reduce((sum, item) => sum + (parseFloat(item.unit_price) * toQty(item.quantity)), 0);
 
     // Get user's store_id for security
     const userStoreId = req.user.role === 'ADMIN' ? store_id : req.user.store_id;
@@ -3072,7 +3116,7 @@ app.post('/api/sales', authMiddleware, async (req, res) => {
 
     // Validate each item
     for (const item of items) {
-      if (!item.product_id || !item.quantity || !item.unit_price) {
+      if (!item.product_id || !(toQty(item.quantity) > 0) || !item.unit_price) {
         return res.status(400).json({ error: 'Each item must have product_id, quantity, and unit_price' });
       }
     }
@@ -3114,7 +3158,7 @@ app.post('/api/sales', authMiddleware, async (req, res) => {
 
     try {
       // Calculate total amount
-      const total_amount = items.reduce((sum, item) => sum + (parseFloat(item.unit_price) * parseInt(item.quantity)), 0);
+      const total_amount = items.reduce((sum, item) => sum + (parseFloat(item.unit_price) * toQty(item.quantity)), 0);
 
       // Create sale with store_id, warehouse_id, and payment_status
       // customer_id can be NULL for retail sales
@@ -3126,7 +3170,7 @@ app.post('/api/sales', authMiddleware, async (req, res) => {
 
       // Process each item in the sale
       for (const item of items) {
-        const totalPrice = parseFloat(item.unit_price) * parseInt(item.quantity);
+        const totalPrice = parseFloat(item.unit_price) * toQty(item.quantity);
 
         // Verify product exists before inserting sale item
         const [productCheck] = await connection.execute(
@@ -3145,7 +3189,7 @@ app.post('/api/sales', authMiddleware, async (req, res) => {
         // Insert sale item
         await connection.execute(
           'INSERT INTO sale_items (sale_id, product_id, quantity, unit_price, total_price) VALUES (?, ?, ?, ?, ?)',
-          [saleId, item.product_id, item.quantity, item.unit_price, totalPrice]
+          [saleId, item.product_id, toQty(item.quantity), item.unit_price, totalPrice]
         );
 
         // Update warehouse stock - only from the specific store's warehouse
@@ -3156,7 +3200,7 @@ app.post('/api/sales', authMiddleware, async (req, res) => {
 
         if (stockRows.length > 0) {
           const stockRow = stockRows[0];
-          const requestedQuantity = parseInt(item.quantity);
+          const requestedQuantity = toQty(item.quantity);
 
           // Check if we have enough stock in this specific warehouse
           if (requestedQuantity > stockRow.total_pieces) {
@@ -3169,7 +3213,7 @@ app.post('/api/sales', authMiddleware, async (req, res) => {
           }
 
           // Deduct from this warehouse only
-          const newTotalPieces = stockRow.total_pieces - requestedQuantity;
+          const newTotalPieces = roundQty(stockRow.total_pieces - requestedQuantity);
 
           await connection.execute(
             'UPDATE warehouse_stock SET total_pieces = ? WHERE id = ?',
@@ -3448,7 +3492,7 @@ app.post('/api/returns/client', authMiddleware, async (req, res) => {
 
     // Validate each item
     for (const item of items) {
-      if (!item.product_id || !item.quantity || !item.unit_price) {
+      if (!item.product_id || !(toQty(item.quantity) > 0) || !item.unit_price) {
         return res.status(400).json({ error: 'Each item must have product_id, quantity, and unit_price' });
       }
     }
@@ -3479,7 +3523,7 @@ app.post('/api/returns/client', authMiddleware, async (req, res) => {
 
     try {
       // Calculate total amount
-      const total_amount = items.reduce((sum, item) => sum + (parseFloat(item.unit_price) * parseInt(item.quantity)), 0);
+      const total_amount = items.reduce((sum, item) => sum + (parseFloat(item.unit_price) * toQty(item.quantity)), 0);
 
       // Create return
       const [returnResult] = await connection.execute(
@@ -3490,12 +3534,12 @@ app.post('/api/returns/client', authMiddleware, async (req, res) => {
 
       // Process each item in the return
       for (const item of items) {
-        const totalPrice = parseFloat(item.unit_price) * parseInt(item.quantity);
+        const totalPrice = parseFloat(item.unit_price) * toQty(item.quantity);
 
         // Insert return item
         await connection.execute(
           'INSERT INTO return_items (return_id, product_id, quantity, unit_price, total_price) VALUES (?, ?, ?, ?, ?)',
-          [returnId, item.product_id, item.quantity, item.unit_price, totalPrice]
+          [returnId, item.product_id, toQty(item.quantity), item.unit_price, totalPrice]
         );
 
         // Update warehouse stock (add back the returned items) to the determined warehouse
@@ -3504,12 +3548,12 @@ app.post('/api/returns/client', authMiddleware, async (req, res) => {
           [returnWarehouseId, item.product_id]
         );
 
-        const addQty = parseInt(item.quantity, 10);
+        const addQty = toQty(item.quantity);
 
         if (stockRows.length > 0) {
           const currentStock = stockRows[0];
           const oldTotalPieces = currentStock.total_pieces;
-          const newTotalPieces = oldTotalPieces + addQty;
+          const newTotalPieces = roundQty(oldTotalPieces + addQty);
 
           await connection.execute(
             'UPDATE warehouse_stock SET total_pieces = ?, updated_at = NOW() WHERE id = ?',
@@ -3594,7 +3638,7 @@ app.post('/api/returns/retail-cash', authMiddleware, async (req, res) => {
 
     // Validate each item
     for (const item of items) {
-      if (!item.product_id || !item.quantity || !item.unit_price) {
+      if (!item.product_id || !(toQty(item.quantity) > 0) || !item.unit_price) {
         return res.status(400).json({ error: 'Each item must have product_id, quantity, and unit_price' });
       }
     }
@@ -3617,7 +3661,7 @@ app.post('/api/returns/retail-cash', authMiddleware, async (req, res) => {
 
     try {
       // Calculate total amount
-      const total_amount = items.reduce((sum, item) => sum + (parseFloat(item.unit_price) * parseInt(item.quantity)), 0);
+      const total_amount = items.reduce((sum, item) => sum + (parseFloat(item.unit_price) * toQty(item.quantity)), 0);
 
       // Create return (without customer_id for retail cash)
       const [returnResult] = await connection.execute(
@@ -3628,12 +3672,12 @@ app.post('/api/returns/retail-cash', authMiddleware, async (req, res) => {
 
       // Process each item in the return
       for (const item of items) {
-        const totalPrice = parseFloat(item.unit_price) * parseInt(item.quantity);
+        const totalPrice = parseFloat(item.unit_price) * toQty(item.quantity);
 
         // Insert return item
         await connection.execute(
           'INSERT INTO return_items (return_id, product_id, quantity, unit_price, total_price) VALUES (?, ?, ?, ?, ?)',
-          [returnId, item.product_id, item.quantity, item.unit_price, totalPrice]
+          [returnId, item.product_id, toQty(item.quantity), item.unit_price, totalPrice]
         );
 
         // Update warehouse stock (add back the returned items)
@@ -3642,12 +3686,12 @@ app.post('/api/returns/retail-cash', authMiddleware, async (req, res) => {
           [returnWarehouseId, item.product_id]
         );
 
-        const addQty = parseInt(item.quantity, 10);
+        const addQty = toQty(item.quantity);
 
         if (stockRows.length > 0) {
           const currentStock = stockRows[0];
           const oldTotalPieces = currentStock.total_pieces;
-          const newTotalPieces = oldTotalPieces + addQty;
+          const newTotalPieces = roundQty(oldTotalPieces + addQty);
 
           await connection.execute(
             'UPDATE warehouse_stock SET total_pieces = ?, updated_at = NOW() WHERE id = ?',
@@ -3730,7 +3774,7 @@ app.post('/api/returns/retail-debt', authMiddleware, async (req, res) => {
 
     // Validate each item
     for (const item of items) {
-      if (!item.product_id || !item.quantity || !item.unit_price) {
+      if (!item.product_id || !(toQty(item.quantity) > 0) || !item.unit_price) {
         return res.status(400).json({ error: 'Each item must have product_id, quantity, and unit_price' });
       }
     }
@@ -3759,7 +3803,7 @@ app.post('/api/returns/retail-debt', authMiddleware, async (req, res) => {
 
     try {
       // Calculate total amount
-      const total_amount = items.reduce((sum, item) => sum + (parseFloat(item.unit_price) * parseInt(item.quantity)), 0);
+      const total_amount = items.reduce((sum, item) => sum + (parseFloat(item.unit_price) * toQty(item.quantity)), 0);
 
       // Create return (link to retail debtor)
       const [returnResult] = await connection.execute(
@@ -3770,12 +3814,12 @@ app.post('/api/returns/retail-debt', authMiddleware, async (req, res) => {
 
       // Process each item in the return
       for (const item of items) {
-        const totalPrice = parseFloat(item.unit_price) * parseInt(item.quantity);
+        const totalPrice = parseFloat(item.unit_price) * toQty(item.quantity);
 
         // Insert return item
         await connection.execute(
           'INSERT INTO return_items (return_id, product_id, quantity, unit_price, total_price) VALUES (?, ?, ?, ?, ?)',
-          [returnId, item.product_id, item.quantity, item.unit_price, totalPrice]
+          [returnId, item.product_id, toQty(item.quantity), item.unit_price, totalPrice]
         );
 
         // Update warehouse stock (add back the returned items)
@@ -3784,12 +3828,12 @@ app.post('/api/returns/retail-debt', authMiddleware, async (req, res) => {
           [returnWarehouseId, item.product_id]
         );
 
-        const addQty = parseInt(item.quantity, 10);
+        const addQty = toQty(item.quantity);
 
         if (stockRows.length > 0) {
           const currentStock = stockRows[0];
           const oldTotalPieces = currentStock.total_pieces;
-          const newTotalPieces = oldTotalPieces + addQty;
+          const newTotalPieces = roundQty(oldTotalPieces + addQty);
 
           await connection.execute(
             'UPDATE warehouse_stock SET total_pieces = ?, updated_at = NOW() WHERE id = ?',
@@ -5276,9 +5320,14 @@ app.put('/api/delivery-operations/receipt/:receipt_id/delivery-cost', authMiddle
       // Create new RECEIPT operation
       const convertedAmount = rate ? (receipt[0].total_amount / rate) : null;
       await connection.execute(
-        'INSERT INTO delivery_operations (delivery_driver_id, stock_receipt_id, sum, currency, rate, converted_sum, type) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-        [delivery_driver_id, receipt_id, receipt[0].total_amount, currency || null, rate || null, convertedAmount, 'RECEIPT']
+        'INSERT INTO delivery_operations (delivery_driver_id, stock_receipt_id, sum, currency, rate, converted_sum, type) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        [delivery_driver_id, receipt_id, delivery_cost, currency || null, rate || null, convertedAmount, 'RECEIPT']
       );
+    }
+
+    // Keep the receipt's own rate in sync so the next receipt picks up the corrected rate
+    if (rate) {
+      await connection.execute('UPDATE stock_receipts SET rate_to_usd = ? WHERE id = ?', [rate, receipt_id]);
     }
 
     // Update the receipt's delivery_driver_id if different
@@ -5289,23 +5338,7 @@ app.put('/api/delivery-operations/receipt/:receipt_id/delivery-cost', authMiddle
       );
     }
 
-    // Update driver balance
-    const [balanceResult] = await connection.execute(
-      `SELECT 
-        COALESCE(SUM(CASE WHEN type = 'RECEIPT' THEN sum ELSE 0 END), 0) - 
-        COALESCE(SUM(CASE WHEN type = 'PAYMENT' THEN sum ELSE 0 END), 0) as balance
-       FROM delivery_operations 
-       WHERE delivery_driver_id = ?`,
-      [delivery_driver_id]
-    );
-
-    const newBalance = parseFloat(balanceResult[0].balance);
-    
-    // Update the driver's balance in delivery_drivers table
-    await connection.execute(
-      'UPDATE delivery_drivers SET balance = ? WHERE id = ?',
-      [newBalance, delivery_driver_id]
-    );
+    const newBalance = await recalcDeliveryDriverBalance(connection, delivery_driver_id);
 
     await connection.commit();
     connection.release();
