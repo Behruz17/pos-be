@@ -585,13 +585,14 @@ app.delete('/api/products/:id', authMiddleware, async (req, res) => {
 
     // A product that still has stock cannot be deleted (its stock would stay in totals but be hidden)
     const [stockCheck] = await db.execute(
-      'SELECT COUNT(*) as count FROM warehouse_stock WHERE product_id = ? AND (total_pieces > 0 OR weight_kg > 0 OR volume_cbm > 0)',
+      'SELECT COUNT(*) as count, COALESCE(SUM(total_pieces), 0) as pieces FROM warehouse_stock WHERE product_id = ? AND (total_pieces > 0 OR weight_kg > 0 OR volume_cbm > 0)',
       [id]
     );
 
     if (stockCheck[0].count > 0) {
+      // Shown to the user as is on the products page
       return res.status(400).json({
-        error: 'Cannot delete product that is currently in stock. Please remove from all warehouses first.'
+        error: `Нельзя удалить: товар есть на складе (${Number(stockCheck[0].pieces)} шт.). Сначала спишите остаток со всех складов.`
       });
     }
 
