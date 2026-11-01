@@ -607,6 +607,152 @@ app.delete('/api/products/:id', authMiddleware, async (req, res) => {
   }
 });
 
+// GET /api/products/statistics?from=YYYY-MM-DD&to=YYYY-MM-DD
+// Per-product stats for a period: received, sold, returned, revenue, profit. Stock is current.
+// Without from/to — all time. Admin only (shows purchase cost and profit).
+//
+// Unit cost (somoni) = weighted average over ALL receipts of the product, using per receipt item:
+//   landed_cost (with delivery) → purchase_cost converted by the receipt's own rates →
+//   purchase_cost as is (old receipts without rates: the user already entered the cost there).
+// Receipts with no cost are skipped; if none are left, cost and profit are null ("—").
+app.get('/api/products/statistics', authMiddleware, async (req, res) => {
+  try {
+    if (req.user.role !== 'ADMIN') {
+      return res.status(403).json({ error: 'Access denied' });
+    }
+
+    const isDate = (v) => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v);
+    const from = isDate(req.query.from) ? req.query.from : null;
+    const to = isDate(req.query.to) ? req.query.to : null;
+
+    // `to` is inclusive: everything before the start of the next day
+    const period = (col) => {
+      const parts = [];
+      const params = [];
+      if (from) { parts.push(`${col} >= ?`); params.push(from); }
+      if (to) { parts.push(`${col} < DATE_ADD(?, INTERVAL 1 DAY)`); params.push(to); }
+      return { where: parts.length ? `WHERE ${parts.join(' AND ')}` : '', params };
+    };
+    const rcp = period('sr.created_at');
+    const sal = period('s.created_at');
+    const ret = period('r.created_at');
+
+    const [rows] = await db.query(
+      `SELECT p.id, p.name, p.product_code, p.image, p.status,
+         COALESCE(st.stock, 0) AS stock,
+         COALESCE(rc.received, 0) AS received,
+         COALESCE(sl.sold_qty, 0) AS sold_qty,
+         COALESCE(sl.revenue, 0) AS revenue,
+         COALESCE(rt.returned_qty, 0) AS returned_qty,
+         COALESCE(rt.returned_amount, 0) AS returned_amount,
+         cost.unit_cost
+       FROM products p
+       LEFT JOIN (
+         SELECT product_id, SUM(total_pieces) AS stock FROM warehouse_stock GROUP BY product_id
+       ) st ON st.product_id = p.id
+       LEFT JOIN (
+         SELECT sri.product_id, SUM(sri.total_pieces) AS received
+         FROM stock_receipt_items sri JOIN stock_receipts sr ON sr.id = sri.receipt_id
+         ${rcp.where}
+         GROUP BY sri.product_id
+       ) rc ON rc.product_id = p.id
+       LEFT JOIN (
+         SELECT si.product_id, SUM(si.quantity) AS sold_qty, SUM(si.total_price) AS revenue
+         FROM sale_items si JOIN sales s ON s.id = si.sale_id
+         ${sal.where}
+         GROUP BY si.product_id
+       ) sl ON sl.product_id = p.id
+       LEFT JOIN (
+         SELECT ri.product_id, SUM(ri.quantity) AS returned_qty, SUM(ri.total_price) AS returned_amount
+         FROM return_items ri JOIN returns r ON r.id = ri.return_id
+         ${ret.where}
+         GROUP BY ri.product_id
+       ) rt ON rt.product_id = p.id
+       LEFT JOIN (
+         SELECT product_id, SUM(cost_somoni * total_pieces) / SUM(total_pieces) AS unit_cost
+         FROM (
+           SELECT sri.product_id, sri.total_pieces,
+             CASE
+               WHEN sri.landed_cost IS NOT NULL THEN sri.landed_cost
+               WHEN sri.purchase_cost IS NOT NULL AND sr.rate_to_usd > 0 AND sr.usd_to_somoni > 0
+                 THEN sri.purchase_cost / sr.rate_to_usd * sr.usd_to_somoni
+               ELSE sri.purchase_cost
+             END AS cost_somoni
+           FROM stock_receipt_items sri
+           JOIN stock_receipts sr ON sr.id = sri.receipt_id
+         ) c
+         WHERE cost_somoni IS NOT NULL AND total_pieces > 0
+         GROUP BY product_id
+       ) cost ON cost.product_id = p.id
+       WHERE p.status = 1 OR sl.sold_qty IS NOT NULL OR rc.received IS NOT NULL OR rt.returned_qty IS NOT NULL
+       ORDER BY p.name`,
+      [...rcp.params, ...sal.params, ...ret.params]
+    );
+
+    const round2 = (n) => Math.round(n * 100) / 100;
+    const round3 = (n) => Math.round(n * 1000) / 1000;
+
+    const totals = { stock: 0, received: 0, sold_qty: 0, revenue: 0, cost: 0, profit: 0, products_without_cost: 0 };
+
+    const items = rows.map((r) => {
+      const soldQty = Number(r.sold_qty) - Number(r.returned_qty);
+      const revenue = Number(r.revenue) - Number(r.returned_amount);
+      const unitCost = r.unit_cost == null ? null : Number(r.unit_cost);
+      const cost = unitCost == null ? null : soldQty * unitCost;
+      const profit = cost == null ? null : revenue - cost;
+      const profitPercent = cost && cost > 0 ? (profit / cost) * 100 : null;
+
+      totals.stock += Number(r.stock);
+      totals.received += Number(r.received);
+      totals.sold_qty += soldQty;
+      totals.revenue += revenue;
+      if (cost == null) {
+        // Profit totals cover only products with a known cost, so profit % stays correct
+        if (soldQty !== 0) totals.products_without_cost += 1;
+      } else {
+        totals.cost += cost;
+        totals.profit += profit;
+      }
+
+      return {
+        product_id: r.id,
+        name: r.name,
+        product_code: r.product_code,
+        image: r.image,
+        deleted: Number(r.status) === 0,
+        stock: round3(Number(r.stock)),
+        received: round3(Number(r.received)),
+        sold_qty: round3(soldQty),
+        returned_qty: round3(Number(r.returned_qty)),
+        revenue: round2(revenue),
+        unit_cost: unitCost == null ? null : round2(unitCost),
+        cost: cost == null ? null : round2(cost),
+        profit: profit == null ? null : round2(profit),
+        profit_percent: profitPercent == null ? null : round2(profitPercent),
+      };
+    });
+
+    res.json({
+      from,
+      to,
+      totals: {
+        stock: round3(totals.stock),
+        received: round3(totals.received),
+        sold_qty: round3(totals.sold_qty),
+        revenue: round2(totals.revenue),
+        cost: round2(totals.cost),
+        profit: round2(totals.profit),
+        profit_percent: totals.cost > 0 ? round2((totals.profit / totals.cost) * 100) : null,
+        products_without_cost: totals.products_without_cost,
+      },
+      items,
+    });
+  } catch (error) {
+    console.error('Get product statistics error:', error);
+    res.status(500).json({ error: 'Server error' });
+  }
+});
+
 // GET /api/products/missing
 app.get('/api/products/missing', authMiddleware, async (req, res) => {
   try {
@@ -3435,7 +3581,7 @@ app.get('/api/sales/:id', authMiddleware, async (req, res) => {
 
     // Get sale header
     const [saleRows] = await db.execute(
-      `SELECT s.id, s.customer_id, c.full_name as customer_name, s.total_amount, s.payment_status, s.created_by, 
+      `SELECT s.id, s.customer_id, c.full_name as customer_name, c.balance as customer_balance, s.total_amount, s.payment_status, s.created_by, 
               u.login as created_by_name, s.created_at, s.store_id, s.warehouse_id, st.name as store_name, w.name as warehouse_name
        FROM sales s
        LEFT JOIN customers c ON s.customer_id = c.id
