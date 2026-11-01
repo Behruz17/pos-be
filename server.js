@@ -4474,6 +4474,103 @@ app.get('/api/stores/:id/financial-summary', authMiddleware, async (req, res) =>
   }
 });
 
+// GET /api/stores/:id/income-chart?month=&year=
+// Money actually received by the store, for the sales chart:
+//   cash — sales paid at once (payment_status = 'PAID', any customer)
+//   debt_payments — payments of debts for goods: registered customers (customer_operations PAYMENT)
+//                   and retail debtors (retail_operations PAYMENT)
+// Reseller operations are not included. With month → one bucket per day, otherwise per month of the year.
+app.get('/api/stores/:id/income-chart', authMiddleware, async (req, res) => {
+  try {
+    const storeId = Number(req.params.id);
+    if (!Number.isInteger(storeId)) {
+      return res.status(400).json({ error: 'Invalid store id' });
+    }
+    if (req.user.role !== 'ADMIN' && Number(req.user.store_id) !== storeId) {
+      return res.status(403).json({ error: 'Access denied' });
+    }
+
+    const year = parseInt(req.query.year, 10) || new Date().getFullYear();
+    const monthRaw = parseInt(req.query.month, 10);
+    const month = monthRaw >= 1 && monthRaw <= 12 ? monthRaw : null;
+
+    // Period [start, end) and bucket key format
+    const pad = (n) => String(n).padStart(2, '0');
+    const start = month ? `${year}-${pad(month)}-01` : `${year}-01-01`;
+    const end = month
+      ? (month === 12 ? `${year + 1}-01-01` : `${year}-${pad(month + 1)}-01`)
+      : `${year + 1}-01-01`;
+    const keyFormat = month ? '%Y-%m-%d' : '%Y-%m';
+
+    const [cashRows] = await db.query(
+      `SELECT DATE_FORMAT(created_at, ?) AS bucket, SUM(total_amount) AS amount, COUNT(*) AS cnt
+       FROM sales
+       WHERE store_id = ? AND payment_status = 'PAID' AND created_at >= ? AND created_at < ?
+       GROUP BY bucket`,
+      [keyFormat, storeId, start, end]
+    );
+    const [customerPayRows] = await db.query(
+      `SELECT DATE_FORMAT(date, ?) AS bucket, SUM(sum) AS amount, COUNT(*) AS cnt
+       FROM customer_operations
+       WHERE store_id = ? AND type = 'PAYMENT' AND date >= ? AND date < ?
+       GROUP BY bucket`,
+      [keyFormat, storeId, start, end]
+    );
+    const [retailPayRows] = await db.query(
+      `SELECT DATE_FORMAT(ro.created_at, ?) AS bucket, SUM(ro.amount) AS amount, COUNT(*) AS cnt
+       FROM retail_operations ro
+       JOIN retail_debtors rd ON rd.id = ro.retail_debtor_id
+       WHERE rd.store_id = ? AND ro.type = 'PAYMENT' AND ro.created_at >= ? AND ro.created_at < ?
+       GROUP BY bucket`,
+      [keyFormat, storeId, start, end]
+    );
+
+    // Every day/month of the period is present, even with zero
+    const buckets = [];
+    if (month) {
+      const days = new Date(year, month, 0).getDate();
+      for (let d = 1; d <= days; d++) buckets.push(`${year}-${pad(month)}-${pad(d)}`);
+    } else {
+      for (let m = 1; m <= 12; m++) buckets.push(`${year}-${pad(m)}`);
+    }
+    const byBucket = new Map(
+      buckets.map((key) => [key, { key, cash: 0, debt_payments: 0, cash_count: 0, payments_count: 0 }])
+    );
+    for (const r of cashRows) {
+      const b = byBucket.get(r.bucket);
+      if (b) { b.cash += Number(r.amount); b.cash_count += Number(r.cnt); }
+    }
+    for (const r of [...customerPayRows, ...retailPayRows]) {
+      const b = byBucket.get(r.bucket);
+      if (b) { b.debt_payments += Number(r.amount); b.payments_count += Number(r.cnt); }
+    }
+
+    const round2 = (n) => Math.round(n * 100) / 100;
+    const items = [...byBucket.values()].map((b) => ({
+      ...b,
+      cash: round2(b.cash),
+      debt_payments: round2(b.debt_payments),
+      total: round2(b.cash + b.debt_payments),
+    }));
+
+    res.json({
+      store_id: storeId,
+      year,
+      month,
+      granularity: month ? 'day' : 'month',
+      totals: {
+        cash: round2(items.reduce((s, i) => s + i.cash, 0)),
+        debt_payments: round2(items.reduce((s, i) => s + i.debt_payments, 0)),
+        total: round2(items.reduce((s, i) => s + i.total, 0)),
+      },
+      items,
+    });
+  } catch (error) {
+    console.error('Get store income chart error:', error);
+    res.status(500).json({ error: 'Server error' });
+  }
+});
+
 // GET /api/stores/financial-summary
 // Get financial summary for ALL stores
 app.get('/api/stores/financial-summary', authMiddleware, async (req, res) => {
