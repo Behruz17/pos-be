@@ -3575,6 +3575,154 @@ app.get('/api/sales', authMiddleware, async (req, res) => {
   }
 });
 
+// ---- Chart helpers: shared by the store income chart and the overall sales statistics ----
+
+const round2 = (n) => Math.round(n * 100) / 100;
+
+// Period from ?year=&month= : [start, end), bucket key format and every bucket key (zeros included).
+// With month → one bucket per day, otherwise one per month of the year.
+const chartPeriod = (query) => {
+  const year = parseInt(query.year, 10) || new Date().getFullYear();
+  const monthRaw = parseInt(query.month, 10);
+  const month = monthRaw >= 1 && monthRaw <= 12 ? monthRaw : null;
+  const pad = (n) => String(n).padStart(2, '0');
+  const start = month ? `${year}-${pad(month)}-01` : `${year}-01-01`;
+  const end = month
+    ? (month === 12 ? `${year + 1}-01-01` : `${year}-${pad(month + 1)}-01`)
+    : `${year + 1}-01-01`;
+  const buckets = [];
+  if (month) {
+    const days = new Date(year, month, 0).getDate();
+    for (let d = 1; d <= days; d++) buckets.push(`${year}-${pad(month)}-${pad(d)}`);
+  } else {
+    for (let m = 1; m <= 12; m++) buckets.push(`${year}-${pad(m)}`);
+  }
+  return { year, month, start, end, buckets, keyFormat: month ? '%Y-%m-%d' : '%Y-%m', granularity: month ? 'day' : 'month' };
+};
+
+// Money actually received: cash sales (payment_status = 'PAID') + payments of debts for goods
+// (customer_operations PAYMENT and retail_operations PAYMENT). Resellers are not included.
+// storeId = null → all stores.
+const getIncomeChartItems = async (p, storeId) => {
+  const [cashRows] = await db.query(
+    `SELECT DATE_FORMAT(created_at, ?) AS bucket, SUM(total_amount) AS amount, COUNT(*) AS cnt
+     FROM sales
+     WHERE (? IS NULL OR store_id = ?) AND payment_status = 'PAID' AND created_at >= ? AND created_at < ?
+     GROUP BY bucket`,
+    [p.keyFormat, storeId, storeId, p.start, p.end]
+  );
+  const [customerPayRows] = await db.query(
+    `SELECT DATE_FORMAT(date, ?) AS bucket, SUM(sum) AS amount, COUNT(*) AS cnt
+     FROM customer_operations
+     WHERE (? IS NULL OR store_id = ?) AND type = 'PAYMENT' AND date >= ? AND date < ?
+     GROUP BY bucket`,
+    [p.keyFormat, storeId, storeId, p.start, p.end]
+  );
+  const [retailPayRows] = await db.query(
+    `SELECT DATE_FORMAT(ro.created_at, ?) AS bucket, SUM(ro.amount) AS amount, COUNT(*) AS cnt
+     FROM retail_operations ro
+     JOIN retail_debtors rd ON rd.id = ro.retail_debtor_id
+     WHERE (? IS NULL OR rd.store_id = ?) AND ro.type = 'PAYMENT' AND ro.created_at >= ? AND ro.created_at < ?
+     GROUP BY bucket`,
+    [p.keyFormat, storeId, storeId, p.start, p.end]
+  );
+
+  const byBucket = new Map(
+    p.buckets.map((key) => [key, { key, cash: 0, debt_payments: 0, cash_count: 0, payments_count: 0 }])
+  );
+  for (const r of cashRows) {
+    const b = byBucket.get(r.bucket);
+    if (b) { b.cash += Number(r.amount); b.cash_count += Number(r.cnt); }
+  }
+  for (const r of [...customerPayRows, ...retailPayRows]) {
+    const b = byBucket.get(r.bucket);
+    if (b) { b.debt_payments += Number(r.amount); b.payments_count += Number(r.cnt); }
+  }
+  return [...byBucket.values()].map((b) => ({
+    ...b,
+    cash: round2(b.cash),
+    debt_payments: round2(b.debt_payments),
+    total: round2(b.cash + b.debt_payments),
+  }));
+};
+
+// GET /api/sales/statistics?year=&month=&store_id=&mode=sales|income  (admin only)
+// mode=sales (default) — turnover: every sale by its total_amount, split into paid at once and sold on debt;
+//                        returns of the period are reported separately and subtracted in totals.net.
+// mode=income          — money received: cash sales + debt payments (same numbers as the store chart).
+// Items always have the same shape: key, first, second, total, first_count, second_count.
+app.get('/api/sales/statistics', authMiddleware, async (req, res) => {
+  try {
+    if (req.user.role !== 'ADMIN') {
+      return res.status(403).json({ error: 'Access denied' });
+    }
+    const mode = req.query.mode === 'income' ? 'income' : 'sales';
+    const storeRaw = parseInt(req.query.store_id, 10);
+    const storeId = Number.isInteger(storeRaw) && storeRaw > 0 ? storeRaw : null;
+    const p = chartPeriod(req.query);
+
+    let items;
+    let returns = null;
+    if (mode === 'income') {
+      items = (await getIncomeChartItems(p, storeId)).map((b) => ({
+        key: b.key, first: b.cash, second: b.debt_payments, total: b.total,
+        first_count: b.cash_count, second_count: b.payments_count,
+      }));
+    } else {
+      const [rows] = await db.query(
+        `SELECT DATE_FORMAT(created_at, ?) AS bucket, payment_status, SUM(total_amount) AS amount, COUNT(*) AS cnt
+         FROM sales
+         WHERE (? IS NULL OR store_id = ?) AND created_at >= ? AND created_at < ?
+         GROUP BY bucket, payment_status`,
+        [p.keyFormat, storeId, storeId, p.start, p.end]
+      );
+      const byBucket = new Map(
+        p.buckets.map((key) => [key, { key, first: 0, second: 0, first_count: 0, second_count: 0 }])
+      );
+      for (const r of rows) {
+        const b = byBucket.get(r.bucket);
+        if (!b) continue;
+        if (r.payment_status === 'PAID') { b.first += Number(r.amount); b.first_count += Number(r.cnt); }
+        else { b.second += Number(r.amount); b.second_count += Number(r.cnt); }
+      }
+      items = [...byBucket.values()].map((b) => ({
+        ...b, first: round2(b.first), second: round2(b.second), total: round2(b.first + b.second),
+      }));
+
+      const [[ret]] = await db.query(
+        `SELECT COALESCE(SUM(total_amount), 0) AS amount, COUNT(*) AS cnt
+         FROM returns
+         WHERE (? IS NULL OR store_id = ?) AND created_at >= ? AND created_at < ?`,
+        [storeId, storeId, p.start, p.end]
+      );
+      returns = { amount: round2(Number(ret.amount)), count: Number(ret.cnt) };
+    }
+
+    const sum = (f) => items.reduce((s, i) => s + i[f], 0);
+    const total = round2(sum('total'));
+    res.json({
+      mode,
+      store_id: storeId,
+      year: p.year,
+      month: p.month,
+      granularity: p.granularity,
+      totals: {
+        first: round2(sum('first')),
+        second: round2(sum('second')),
+        total,
+        first_count: sum('first_count'),
+        second_count: sum('second_count'),
+        net: returns ? round2(total - returns.amount) : total,
+      },
+      returns,
+      items,
+    });
+  } catch (error) {
+    console.error('Get sales statistics error:', error);
+    res.status(500).json({ error: 'Server error' });
+  }
+});
+
 // GET /api/sales/:id
 app.get('/api/sales/:id', authMiddleware, async (req, res) => {
   try {
@@ -4490,74 +4638,14 @@ app.get('/api/stores/:id/income-chart', authMiddleware, async (req, res) => {
       return res.status(403).json({ error: 'Access denied' });
     }
 
-    const year = parseInt(req.query.year, 10) || new Date().getFullYear();
-    const monthRaw = parseInt(req.query.month, 10);
-    const month = monthRaw >= 1 && monthRaw <= 12 ? monthRaw : null;
-
-    // Period [start, end) and bucket key format
-    const pad = (n) => String(n).padStart(2, '0');
-    const start = month ? `${year}-${pad(month)}-01` : `${year}-01-01`;
-    const end = month
-      ? (month === 12 ? `${year + 1}-01-01` : `${year}-${pad(month + 1)}-01`)
-      : `${year + 1}-01-01`;
-    const keyFormat = month ? '%Y-%m-%d' : '%Y-%m';
-
-    const [cashRows] = await db.query(
-      `SELECT DATE_FORMAT(created_at, ?) AS bucket, SUM(total_amount) AS amount, COUNT(*) AS cnt
-       FROM sales
-       WHERE store_id = ? AND payment_status = 'PAID' AND created_at >= ? AND created_at < ?
-       GROUP BY bucket`,
-      [keyFormat, storeId, start, end]
-    );
-    const [customerPayRows] = await db.query(
-      `SELECT DATE_FORMAT(date, ?) AS bucket, SUM(sum) AS amount, COUNT(*) AS cnt
-       FROM customer_operations
-       WHERE store_id = ? AND type = 'PAYMENT' AND date >= ? AND date < ?
-       GROUP BY bucket`,
-      [keyFormat, storeId, start, end]
-    );
-    const [retailPayRows] = await db.query(
-      `SELECT DATE_FORMAT(ro.created_at, ?) AS bucket, SUM(ro.amount) AS amount, COUNT(*) AS cnt
-       FROM retail_operations ro
-       JOIN retail_debtors rd ON rd.id = ro.retail_debtor_id
-       WHERE rd.store_id = ? AND ro.type = 'PAYMENT' AND ro.created_at >= ? AND ro.created_at < ?
-       GROUP BY bucket`,
-      [keyFormat, storeId, start, end]
-    );
-
-    // Every day/month of the period is present, even with zero
-    const buckets = [];
-    if (month) {
-      const days = new Date(year, month, 0).getDate();
-      for (let d = 1; d <= days; d++) buckets.push(`${year}-${pad(month)}-${pad(d)}`);
-    } else {
-      for (let m = 1; m <= 12; m++) buckets.push(`${year}-${pad(m)}`);
-    }
-    const byBucket = new Map(
-      buckets.map((key) => [key, { key, cash: 0, debt_payments: 0, cash_count: 0, payments_count: 0 }])
-    );
-    for (const r of cashRows) {
-      const b = byBucket.get(r.bucket);
-      if (b) { b.cash += Number(r.amount); b.cash_count += Number(r.cnt); }
-    }
-    for (const r of [...customerPayRows, ...retailPayRows]) {
-      const b = byBucket.get(r.bucket);
-      if (b) { b.debt_payments += Number(r.amount); b.payments_count += Number(r.cnt); }
-    }
-
-    const round2 = (n) => Math.round(n * 100) / 100;
-    const items = [...byBucket.values()].map((b) => ({
-      ...b,
-      cash: round2(b.cash),
-      debt_payments: round2(b.debt_payments),
-      total: round2(b.cash + b.debt_payments),
-    }));
+    const period = chartPeriod(req.query);
+    const items = await getIncomeChartItems(period, storeId);
 
     res.json({
       store_id: storeId,
-      year,
-      month,
-      granularity: month ? 'day' : 'month',
+      year: period.year,
+      month: period.month,
+      granularity: period.granularity,
       totals: {
         cash: round2(items.reduce((s, i) => s + i.cash, 0)),
         debt_payments: round2(items.reduce((s, i) => s + i.debt_payments, 0)),
