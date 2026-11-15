@@ -29,6 +29,13 @@ const pool = mysql.createPool({
   waitForConnections: true,
   connectionLimit: 10,
   queueLimit: 0,
+  // Beget MySQL closes a connection after 30 s without queries (wait_timeout = 30).
+  // The pool's default keeps idle connections for 60 s, so the first query after a pause
+  // could get an already closed connection (ER_CLIENT_INTERACTION_TIMEOUT → HTTP 500).
+  // Close idle connections after 20 s, before the server does.
+  maxIdle: 0,
+  idleTimeout: 20000,
+  enableKeepAlive: true,
   typeCast
 });
 

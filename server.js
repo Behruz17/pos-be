@@ -608,6 +608,29 @@ app.delete('/api/products/:id', authMiddleware, async (req, res) => {
   }
 });
 
+// Cost of one receipt item line in somoni:
+//   landed_cost (with delivery) → purchase_cost converted by the receipt's own rates →
+//   purchase_cost as is (old receipts without rates: the user already entered the cost there).
+// Expects aliases sri (stock_receipt_items) and sr (stock_receipts).
+const RECEIPT_ITEM_COST_SQL = `CASE
+    WHEN sri.landed_cost IS NOT NULL THEN sri.landed_cost
+    WHEN sri.purchase_cost IS NOT NULL AND sr.rate_to_usd > 0 AND sr.usd_to_somoni > 0
+      THEN sri.purchase_cost / sr.rate_to_usd * sr.usd_to_somoni
+    ELSE sri.purchase_cost
+  END`;
+
+// Unit cost per product (somoni): weighted average over ALL receipts of the product.
+// Columns: product_id, unit_cost. Receipt lines without cost are skipped.
+const UNIT_COST_SQL = `
+  SELECT product_id, SUM(cost_somoni * total_pieces) / SUM(total_pieces) AS unit_cost
+  FROM (
+    SELECT sri.product_id, sri.total_pieces, ${RECEIPT_ITEM_COST_SQL} AS cost_somoni
+    FROM stock_receipt_items sri
+    JOIN stock_receipts sr ON sr.id = sri.receipt_id
+  ) c
+  WHERE cost_somoni IS NOT NULL AND total_pieces > 0
+  GROUP BY product_id`;
+
 // GET /api/products/statistics?from=YYYY-MM-DD&to=YYYY-MM-DD
 // Per-product stats for a period: received, sold, returned, revenue, profit. Stock is current.
 // Without from/to — all time. Admin only (shows purchase cost and profit).
@@ -669,22 +692,7 @@ app.get('/api/products/statistics', authMiddleware, async (req, res) => {
          ${ret.where}
          GROUP BY ri.product_id
        ) rt ON rt.product_id = p.id
-       LEFT JOIN (
-         SELECT product_id, SUM(cost_somoni * total_pieces) / SUM(total_pieces) AS unit_cost
-         FROM (
-           SELECT sri.product_id, sri.total_pieces,
-             CASE
-               WHEN sri.landed_cost IS NOT NULL THEN sri.landed_cost
-               WHEN sri.purchase_cost IS NOT NULL AND sr.rate_to_usd > 0 AND sr.usd_to_somoni > 0
-                 THEN sri.purchase_cost / sr.rate_to_usd * sr.usd_to_somoni
-               ELSE sri.purchase_cost
-             END AS cost_somoni
-           FROM stock_receipt_items sri
-           JOIN stock_receipts sr ON sr.id = sri.receipt_id
-         ) c
-         WHERE cost_somoni IS NOT NULL AND total_pieces > 0
-         GROUP BY product_id
-       ) cost ON cost.product_id = p.id
+       LEFT JOIN (${UNIT_COST_SQL}) cost ON cost.product_id = p.id
        WHERE p.status = 1 OR sl.sold_qty IS NOT NULL OR rc.received IS NOT NULL OR rt.returned_qty IS NOT NULL
        ORDER BY p.name`,
       [...rcp.params, ...sal.params, ...ret.params]
@@ -3719,6 +3727,234 @@ app.get('/api/sales/statistics', authMiddleware, async (req, res) => {
     });
   } catch (error) {
     console.error('Get sales statistics error:', error);
+    res.status(500).json({ error: 'Server error' });
+  }
+});
+
+// GET /api/statistics/overview?year=&month=&store_id=  (admin only)
+// year=all → all time. Period figures: receipts, sales, returns, debt sales (карз), payments, profit.
+// Current figures (ignore the period): debts owed to us, what we owe suppliers and delivery drivers, stock value.
+// store_id filters sales, returns, customer payments and debts by store; receipts and stock by the store's
+// warehouse. Suppliers and drivers are company-wide and ignore store_id.
+// Money: somoni, except suppliers (each supplier's own currency) and drivers (USD, as entered).
+app.get('/api/statistics/overview', authMiddleware, async (req, res) => {
+  try {
+    if (req.user.role !== 'ADMIN') {
+      return res.status(403).json({ error: 'Access denied' });
+    }
+    const allTime = req.query.year === 'all';
+    const p = allTime ? null : chartPeriod(req.query);
+    const storeRaw = parseInt(req.query.store_id, 10);
+    const storeId = Number.isInteger(storeRaw) && storeRaw > 0 ? storeRaw : null;
+
+    let warehouseId = null;
+    if (storeId) {
+      const [[store]] = await db.query('SELECT warehouse_id FROM stores WHERE id = ?', [storeId]);
+      if (!store) return res.status(404).json({ error: 'Store not found' });
+      warehouseId = store.warehouse_id;
+    }
+
+    // " AND col >= ? AND col < ?" for the period, " AND col = ?" for store / warehouse; empty when not filtered
+    const per = (col) => (p ? [` AND ${col} >= ? AND ${col} < ?`, [p.start, p.end]] : ['', []]);
+    const eq = (col, v) => (v ? [` AND ${col} = ?`, [v]] : ['', []]);
+    const where = (...conds) => [conds.map((c) => c[0]).join(''), conds.flatMap((c) => c[1])];
+    const num = (v) => Number(v) || 0;
+
+    // Receipts of the period, valued at cost in somoni
+    const [rw, rp] = where(per('sr.created_at'), eq('sr.warehouse_id', storeId ? warehouseId : null));
+    const [[rcp]] = await db.query(
+      `SELECT COUNT(DISTINCT sr.id) AS cnt,
+         SUM((${RECEIPT_ITEM_COST_SQL}) * sri.total_pieces) AS amount,
+         SUM(CASE WHEN (${RECEIPT_ITEM_COST_SQL}) IS NULL THEN 1 ELSE 0 END) AS lines_without_cost
+       FROM stock_receipt_items sri JOIN stock_receipts sr ON sr.id = sri.receipt_id
+       WHERE 1=1${rw}`,
+      rp
+    );
+
+    // Sales and returns of the period
+    const [sw, sp] = where(per('created_at'), eq('store_id', storeId));
+    const [salesRows] = await db.query(
+      `SELECT payment_status, COUNT(*) AS cnt, SUM(total_amount) AS amount FROM sales WHERE 1=1${sw} GROUP BY payment_status`,
+      sp
+    );
+    const [[ret]] = await db.query(
+      `SELECT COUNT(*) AS cnt, COALESCE(SUM(total_amount), 0) AS amount FROM returns WHERE 1=1${sw}`,
+      sp
+    );
+    const paid = salesRows.find((r) => r.payment_status === 'PAID') || {};
+    const debtRows = salesRows.filter((r) => r.payment_status !== 'PAID');
+    const salesCount = salesRows.reduce((s, r) => s + num(r.cnt), 0);
+    const salesAmount = salesRows.reduce((s, r) => s + num(r.amount), 0);
+
+    // Payments of the period: to us from customers and retail debtors; from us to suppliers and drivers
+    const [cw, cp] = where(per('date'), eq('store_id', storeId));
+    const [[custPay]] = await db.query(
+      `SELECT COUNT(*) AS cnt, COALESCE(SUM(sum), 0) AS amount FROM customer_operations WHERE type = 'PAYMENT'${cw}`,
+      cp
+    );
+    const [ow, op] = where(per('ro.created_at'), eq('rd.store_id', storeId));
+    const [[retailPay]] = await db.query(
+      `SELECT COUNT(*) AS cnt, COALESCE(SUM(ro.amount), 0) AS amount
+       FROM retail_operations ro JOIN retail_debtors rd ON rd.id = ro.retail_debtor_id
+       WHERE ro.type = 'PAYMENT'${ow}`,
+      op
+    );
+    const [uw, up] = where(per('so.date'));
+    const [supplierPay] = await db.query(
+      `SELECT COALESCE(s.currency, 'unknown') AS currency, COUNT(*) AS cnt, SUM(so.sum) AS amount
+       FROM supplier_operations so JOIN suppliers s ON s.id = so.supplier_id
+       WHERE so.type = 'PAYMENT'${uw}
+       GROUP BY currency ORDER BY currency`,
+      up
+    );
+    const [dw, dp] = where(per('date'));
+    const [[driverPay]] = await db.query(
+      `SELECT COUNT(*) AS cnt, COALESCE(SUM(sum), 0) AS amount FROM delivery_operations WHERE type = 'PAYMENT'${dw}`,
+      dp
+    );
+
+    // Debts owed to us right now (only positive balances)
+    const [kw, kp] = where(eq('store_id', storeId));
+    const [[custDebt]] = await db.query(
+      `SELECT COUNT(*) AS cnt, COALESCE(SUM(-balance), 0) AS amount FROM customers WHERE balance < 0 AND status = 1${kw}`,
+      kp
+    );
+    const [tw, tp] = where(eq('rd.store_id', storeId));
+    const [[retailDebt]] = await db.query(
+      `SELECT COUNT(*) AS cnt, COALESCE(SUM(bal), 0) AS amount FROM (
+         SELECT rd.id, SUM(CASE WHEN ro.type = 'DEBT' THEN ro.amount ELSE -ro.amount END) AS bal
+         FROM retail_debtors rd JOIN retail_operations ro ON ro.retail_debtor_id = rd.id
+         WHERE 1=1${tw}
+         GROUP BY rd.id HAVING bal > 0
+       ) x`,
+      tp
+    );
+
+    // What we owe suppliers (per currency) and delivery drivers, right now
+    const [supplierBal] = await db.query(
+      `SELECT COALESCE(s.currency, 'unknown') AS currency,
+         SUM(CASE WHEN so.type = 'RECEIPT' THEN so.sum ELSE 0 END) AS received,
+         SUM(CASE WHEN so.type = 'PAYMENT' THEN so.sum ELSE 0 END) AS paid
+       FROM supplier_operations so JOIN suppliers s ON s.id = so.supplier_id
+       GROUP BY currency ORDER BY currency`
+    );
+    const [[driverBal]] = await db.query(
+      `SELECT COALESCE(SUM(CASE WHEN type = 'RECEIPT' THEN sum ELSE 0 END), 0) AS accrued,
+         COALESCE(SUM(CASE WHEN type = 'PAYMENT' THEN sum ELSE 0 END), 0) AS paid
+       FROM delivery_operations`
+    );
+
+    // Profit of the period and stock value: per product, with the same unit cost as product statistics
+    const [costRows] = await db.query(UNIT_COST_SQL);
+    const unitCost = new Map(costRows.map((r) => [r.product_id, num(r.unit_cost)]));
+    const [iw, ip] = where(per('s.created_at'), eq('s.store_id', storeId));
+    const [soldRows] = await db.query(
+      `SELECT si.product_id, SUM(si.quantity) AS qty, SUM(si.total_price) AS revenue
+       FROM sale_items si JOIN sales s ON s.id = si.sale_id WHERE 1=1${iw} GROUP BY si.product_id`,
+      ip
+    );
+    const [xw, xp] = where(per('r.created_at'), eq('r.store_id', storeId));
+    const [returnedRows] = await db.query(
+      `SELECT ri.product_id, SUM(ri.quantity) AS qty, SUM(ri.total_price) AS amount
+       FROM return_items ri JOIN returns r ON r.id = ri.return_id WHERE 1=1${xw} GROUP BY ri.product_id`,
+      xp
+    );
+    const byProduct = new Map();
+    for (const r of soldRows) byProduct.set(r.product_id, { qty: num(r.qty), revenue: num(r.revenue) });
+    for (const r of returnedRows) {
+      const b = byProduct.get(r.product_id) || { qty: 0, revenue: 0 };
+      b.qty -= num(r.qty);
+      b.revenue -= num(r.amount);
+      byProduct.set(r.product_id, b);
+    }
+    const profit = { revenue: 0, cost: 0, profit: 0, products_without_cost: 0 };
+    for (const [productId, b] of byProduct) {
+      const c = unitCost.get(productId);
+      if (c === undefined) {
+        // Profit covers only products with a known cost, so profit % stays correct
+        if (b.qty !== 0) profit.products_without_cost += 1;
+        continue;
+      }
+      profit.revenue += b.revenue;
+      profit.cost += b.qty * c;
+    }
+    profit.profit = profit.revenue - profit.cost;
+
+    const [ww, wp] = where(eq('warehouse_id', storeId ? warehouseId : null));
+    const [stockRows] = await db.query(
+      `SELECT product_id, SUM(total_pieces) AS pieces FROM warehouse_stock WHERE 1=1${ww} GROUP BY product_id HAVING pieces > 0`,
+      wp
+    );
+    const stock = { value: 0, pieces: 0, products: stockRows.length, products_without_cost: 0 };
+    for (const r of stockRows) {
+      const pieces = num(r.pieces);
+      stock.pieces += pieces;
+      const c = unitCost.get(r.product_id);
+      if (c === undefined) stock.products_without_cost += 1;
+      else stock.value += pieces * c;
+    }
+
+    const debtAmount = debtRows.reduce((s, r) => s + num(r.amount), 0);
+    res.json({
+      year: p ? p.year : null,
+      month: p ? p.month : null,
+      store_id: storeId,
+      receipts: {
+        count: num(rcp.cnt),
+        amount: round2(num(rcp.amount)),
+        lines_without_cost: num(rcp.lines_without_cost),
+      },
+      sales: {
+        count: salesCount,
+        amount: round2(salesAmount),
+        paid_count: num(paid.cnt),
+        paid_amount: round2(num(paid.amount)),
+        debt_count: debtRows.reduce((s, r) => s + num(r.cnt), 0),
+        debt_amount: round2(debtAmount),
+        returns_count: num(ret.cnt),
+        returns_amount: round2(num(ret.amount)),
+        net: round2(salesAmount - num(ret.amount)),
+      },
+      payments: {
+        from_customers: {
+          count: num(custPay.cnt) + num(retailPay.cnt),
+          amount: round2(num(custPay.amount) + num(retailPay.amount)),
+        },
+        to_suppliers: supplierPay.map((r) => ({ currency: r.currency, count: num(r.cnt), amount: round2(num(r.amount)) })),
+        to_drivers: { count: num(driverPay.cnt), amount: round2(num(driverPay.amount)) },
+      },
+      debts: {
+        customers: { count: num(custDebt.cnt), amount: round2(num(custDebt.amount)) },
+        retail: { count: num(retailDebt.cnt), amount: round2(num(retailDebt.amount)) },
+        total: round2(num(custDebt.amount) + num(retailDebt.amount)),
+      },
+      suppliers: supplierBal.map((r) => ({
+        currency: r.currency,
+        received: round2(num(r.received)),
+        paid: round2(num(r.paid)),
+        remaining: round2(num(r.received) - num(r.paid)),
+      })),
+      drivers: {
+        accrued: round2(num(driverBal.accrued)),
+        paid: round2(num(driverBal.paid)),
+        remaining: round2(num(driverBal.accrued) - num(driverBal.paid)),
+      },
+      profit: {
+        revenue: round2(profit.revenue),
+        cost: round2(profit.cost),
+        profit: round2(profit.profit),
+        percent: profit.cost > 0 ? round2((profit.profit / profit.cost) * 100) : null,
+        products_without_cost: profit.products_without_cost,
+      },
+      stock: {
+        value: round2(stock.value),
+        pieces: Math.round(stock.pieces * 1000) / 1000,
+        products: stock.products,
+        products_without_cost: stock.products_without_cost,
+      },
+    });
+  } catch (error) {
+    console.error('Get statistics overview error:', error);
     res.status(500).json({ error: 'Server error' });
   }
 });
