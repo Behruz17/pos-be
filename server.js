@@ -3477,7 +3477,15 @@ app.post('/api/sales', authMiddleware, async (req, res) => {
 // GET /api/sales
 app.get('/api/sales', authMiddleware, async (req, res) => {
   try {
-    const { day, month, year, store_id } = req.query;
+    const { store_id } = req.query;
+    // Integers only: these values are inlined into the SQL below
+    const toInt = (v) => (v === undefined || v === '' ? undefined : parseInt(v, 10) || undefined);
+    const day = toInt(req.query.day);
+    const month = toInt(req.query.month);
+    const year = toInt(req.query.year);
+    // include_customers=1 → also sales to registered customers, their returns and debt payments.
+    // Every row has channel: 'RETAIL' or 'CUSTOMER'.
+    const includeCustomers = req.query.include_customers === '1' || req.query.include_customers === 'true';
 
     // Return retail sales + debt payments + retail cash returns
     // This combines:
@@ -3504,6 +3512,92 @@ app.get('/api/sales', authMiddleware, async (req, res) => {
     let storeConditionDebtor = store_id ? ` AND rd.store_id = ${parseInt(store_id)}` : '';
     let storeConditionReturn = store_id ? ` AND r.store_id = ${parseInt(store_id)}` : '';
 
+    // " AND <col> ..." for the selected day / month / year
+    const dateFilter = (col) =>
+      day && month && year
+        ? ` AND DATE(${col}) = '${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}'`
+        : month && year
+          ? ` AND YEAR(${col}) = ${year} AND MONTH(${col}) = ${month}`
+          : year
+            ? ` AND YEAR(${col}) = ${year}`
+            : '';
+    const storeFilter = (col) => (store_id ? ` AND ${col} = ${parseInt(store_id, 10) || 0}` : '');
+
+    // Registered customers: sales, returns and payments of their debts
+    const customerParts = `
+        UNION ALL
+
+        SELECT
+          'SALE' as type,
+          s.id as transaction_id,
+          NULL as retail_debtor_id,
+          s.total_amount as amount,
+          s.payment_status,
+          s.created_at,
+          s.created_by,
+          u.login as created_by_name,
+          s.store_id,
+          st.name as store_name,
+          s.warehouse_id,
+          w.name as warehouse_name,
+          c.full_name as customer_name,
+          c.phone,
+          'CUSTOMER' as channel
+        FROM sales s
+        JOIN customers c ON c.id = s.customer_id
+        LEFT JOIN stores st ON s.store_id = st.id
+        LEFT JOIN warehouses w ON s.warehouse_id = w.id
+        JOIN users u ON s.created_by = u.id
+        WHERE 1 = 1${storeFilter('s.store_id')}${dateFilter('s.created_at')}
+
+        UNION ALL
+
+        SELECT
+          'PAYMENT' as type,
+          co.id as transaction_id,
+          NULL as retail_debtor_id,
+          co.sum as amount,
+          'PAID' as payment_status,
+          co.date as created_at,
+          NULL as created_by,
+          NULL as created_by_name,
+          co.store_id,
+          NULL as store_name,
+          NULL as warehouse_id,
+          NULL as warehouse_name,
+          c.full_name as customer_name,
+          c.phone,
+          'CUSTOMER' as channel
+        FROM customer_operations co
+        JOIN customers c ON c.id = co.customer_id
+        WHERE co.type = 'PAYMENT'${storeFilter('co.store_id')}${dateFilter('co.date')}
+
+        UNION ALL
+
+        SELECT
+          'RETURN' as type,
+          r.id as transaction_id,
+          NULL as retail_debtor_id,
+          r.total_amount as amount,
+          'REFUND' as payment_status,
+          r.created_at,
+          r.created_by,
+          u.login as created_by_name,
+          r.store_id,
+          st.name as store_name,
+          r.warehouse_id,
+          w.name as warehouse_name,
+          c.full_name as customer_name,
+          c.phone,
+          'CUSTOMER' as channel
+        FROM returns r
+        JOIN customers c ON c.id = r.customer_id
+        LEFT JOIN stores st ON r.store_id = st.id
+        LEFT JOIN warehouses w ON r.warehouse_id = w.id
+        JOIN users u ON r.created_by = u.id
+        WHERE 1 = 1${storeFilter('r.store_id')}${dateFilter('r.created_at')}
+    `;
+
     let query = `
       SELECT * FROM (
         SELECT 
@@ -3520,7 +3614,8 @@ app.get('/api/sales', authMiddleware, async (req, res) => {
           s.warehouse_id,
           w.name as warehouse_name,
           NULL as customer_name,
-          NULL as phone
+          NULL as phone,
+          'RETAIL' as channel
         FROM sales s
         LEFT JOIN stores st ON s.store_id = st.id
         LEFT JOIN warehouses w ON s.warehouse_id = w.id
@@ -3543,7 +3638,8 @@ app.get('/api/sales', authMiddleware, async (req, res) => {
           NULL as warehouse_id,
           NULL as warehouse_name,
           rd.customer_name,
-          rd.phone
+          rd.phone,
+          'RETAIL' as channel
         FROM retail_operations ro
         JOIN retail_debtors rd ON ro.retail_debtor_id = rd.id
         WHERE ro.type IN ('PAYMENT','RETURN')${storeConditionDebtor}${day && month && year ? ` AND DATE(ro.created_at) = '${dateConditions[0]}'` : (month && year ? ` AND YEAR(ro.created_at) = ${dateConditions[0]} AND MONTH(ro.created_at) = ${dateConditions[1]}` : (year ? ` AND YEAR(ro.created_at) = ${dateConditions[0]}` : ''))}
@@ -3564,12 +3660,14 @@ app.get('/api/sales', authMiddleware, async (req, res) => {
           r.warehouse_id,
           w.name as warehouse_name,
           NULL as customer_name,
-          NULL as phone
+          NULL as phone,
+          'RETAIL' as channel
         FROM returns r
         LEFT JOIN stores st ON r.store_id = st.id
         LEFT JOIN warehouses w ON r.warehouse_id = w.id
         JOIN users u ON r.created_by = u.id
         WHERE r.customer_id IS NULL AND r.retail_debtor_id IS NULL${storeConditionReturn}${day && month && year ? ` AND DATE(r.created_at) = '${dateConditions[0]}'` : (month && year ? ` AND YEAR(r.created_at) = ${dateConditions[0]} AND MONTH(r.created_at) = ${dateConditions[1]}` : (year ? ` AND YEAR(r.created_at) = ${dateConditions[0]}` : ''))}
+        ${includeCustomers ? customerParts : ''}
       ) as transactions
       ORDER BY created_at DESC
     `;
