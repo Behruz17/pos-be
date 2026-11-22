@@ -765,7 +765,13 @@ app.get('/api/products/statistics', authMiddleware, async (req, res) => {
 // GET /api/products/missing
 app.get('/api/products/missing', authMiddleware, async (req, res) => {
   try {
-    // Get all products with their notification thresholds and total stock across all warehouses
+    // Optional ?warehouse_id= : compare stock of that warehouse only (default: all warehouses)
+    const warehouseId = req.query.warehouse_id ? Number(req.query.warehouse_id) : null;
+    if (warehouseId !== null && !Number.isInteger(warehouseId)) {
+      return res.status(400).json({ error: 'Invalid warehouse_id' });
+    }
+
+    // Get all products with their notification thresholds and total stock (all warehouses or one)
     // Also get the last supplier who delivered this product
     const [rows] = await db.execute(
       `SELECT p.id, p.name, p.manufacturer, p.product_code, p.image, p.notification_threshold, COALESCE(total_stock.total_quantity, 0) as total_stock,
@@ -774,6 +780,7 @@ app.get('/api/products/missing', authMiddleware, async (req, res) => {
        LEFT JOIN (
          SELECT product_id, SUM(total_pieces) as total_quantity
          FROM warehouse_stock
+         ${warehouseId !== null ? 'WHERE warehouse_id = ?' : ''}
          GROUP BY product_id
        ) total_stock ON p.id = total_stock.product_id
        LEFT JOIN (
@@ -784,7 +791,8 @@ app.get('/api/products/missing', authMiddleware, async (req, res) => {
          WHERE sr.supplier_id IS NOT NULL
        ) last_supplier ON p.id = last_supplier.product_id AND last_supplier.rn = 1
        WHERE p.status = 1 AND COALESCE(total_stock.total_quantity, 0) < p.notification_threshold
-       ORDER BY p.name`
+       ORDER BY p.name`,
+      warehouseId !== null ? [warehouseId] : []
     );
 
     res.json(rows);
