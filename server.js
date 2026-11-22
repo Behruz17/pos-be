@@ -794,6 +794,98 @@ app.get('/api/products/missing', authMiddleware, async (req, res) => {
   }
 });
 
+// GET /api/products/forecast?start_month=YYYY-MM&months=1..3&warehouse_id=
+// Purchase forecast: what sold in the same months last year (sales minus returns)
+// compared with current stock. Returns only products where stock is short.
+app.get('/api/products/forecast', authMiddleware, async (req, res) => {
+  try {
+    const startMonth = String(req.query.start_month || '');
+    if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(startMonth)) {
+      return res.status(400).json({ error: 'start_month must be YYYY-MM' });
+    }
+    const months = Number(req.query.months || 3);
+    if (![1, 2, 3].includes(months)) {
+      return res.status(400).json({ error: 'months must be 1, 2 or 3' });
+    }
+    const warehouseId = req.query.warehouse_id ? Number(req.query.warehouse_id) : null;
+    if (warehouseId !== null && !Number.isInteger(warehouseId)) {
+      return res.status(400).json({ error: 'Invalid warehouse_id' });
+    }
+
+    // Same months, one year earlier: [from, to)
+    const [y, m] = startMonth.split('-').map(Number);
+    const fmt = (yy, mm) => `${yy}-${String(mm).padStart(2, '0')}-01`;
+    const toIdx = (y - 1) * 12 + (m - 1) + months;
+    const from = fmt(y - 1, m);
+    const to = fmt(Math.floor(toIdx / 12), (toIdx % 12) + 1);
+
+    const whSale = warehouseId !== null ? 'AND s.warehouse_id = ?' : '';
+    const whRet = warehouseId !== null ? 'AND r.warehouse_id = ?' : '';
+    const whStock = warehouseId !== null ? 'WHERE warehouse_id = ?' : '';
+    const wp = warehouseId !== null ? [warehouseId] : [];
+
+    const [rows] = await db.query(
+      `SELECT p.id, p.name, p.manufacturer, p.product_code, p.image,
+         COALESCE(sl.sold_qty, 0) - COALESCE(rt.returned_qty, 0) AS sold_last_year,
+         COALESCE(st.stock, 0) AS total_stock,
+         last_supplier.supplier_id AS last_supplier_id
+       FROM products p
+       JOIN (
+         SELECT si.product_id, SUM(si.quantity) AS sold_qty
+         FROM sale_items si JOIN sales s ON s.id = si.sale_id
+         WHERE s.created_at >= ? AND s.created_at < ? ${whSale}
+         GROUP BY si.product_id
+       ) sl ON sl.product_id = p.id
+       LEFT JOIN (
+         SELECT ri.product_id, SUM(ri.quantity) AS returned_qty
+         FROM return_items ri JOIN returns r ON r.id = ri.return_id
+         WHERE r.created_at >= ? AND r.created_at < ? ${whRet}
+         GROUP BY ri.product_id
+       ) rt ON rt.product_id = p.id
+       LEFT JOIN (
+         SELECT product_id, SUM(total_pieces) AS stock
+         FROM warehouse_stock ${whStock}
+         GROUP BY product_id
+       ) st ON st.product_id = p.id
+       LEFT JOIN (
+         SELECT sri.product_id, sr.supplier_id,
+           ROW_NUMBER() OVER (PARTITION BY sri.product_id ORDER BY sr.created_at DESC) AS rn
+         FROM stock_receipt_items sri
+         JOIN stock_receipts sr ON sri.receipt_id = sr.id
+         WHERE sr.supplier_id IS NOT NULL
+       ) last_supplier ON last_supplier.product_id = p.id AND last_supplier.rn = 1
+       WHERE p.status = 1
+       HAVING sold_last_year > 0 AND sold_last_year > total_stock
+       ORDER BY sold_last_year DESC, p.name`,
+      [from, to, ...wp, from, to, ...wp, ...wp]
+    );
+
+    const round3 = (n) => Math.round(n * 1000) / 1000;
+    const items = rows.map((r) => {
+      const sold = round3(Number(r.sold_last_year));
+      const stock = round3(Number(r.total_stock));
+      return {
+        id: r.id,
+        name: r.name,
+        manufacturer: r.manufacturer,
+        product_code: r.product_code,
+        image: r.image,
+        sold_last_year: sold,
+        total_stock: stock,
+        shortage: round3(sold - stock),
+        last_supplier_id: r.last_supplier_id,
+      };
+    });
+
+    // `to` is exclusive; report the inclusive last day for display
+    const lastDay = new Date(Date.UTC(Math.floor(toIdx / 12), toIdx % 12, 0)).toISOString().slice(0, 10);
+    res.json({ period: { from, to: lastDay }, items });
+  } catch (error) {
+    console.error('Get purchase forecast error:', error);
+    res.status(500).json({ error: 'Server error' });
+  }
+});
+
 // POST /api/warehouses
 app.post('/api/warehouses', authMiddleware, async (req, res) => {
   try {
