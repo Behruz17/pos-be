@@ -879,7 +879,62 @@ app.get('/api/products/forecast', authMiddleware, async (req, res) => {
 
     // `to` is exclusive; report the inclusive last day for display
     const lastDay = new Date(Date.UTC(Math.floor(toIdx / 12), toIdx % 12, 0)).toISOString().slice(0, 10);
-    res.json({ period: { from, to: lastDay }, items });
+    // Goods we took from resellers (RECEIPT) in the same period last year vs current stock.
+    // One row per product + reseller; folded per product below.
+    // The operation's warehouse is the warehouse of its store.
+    const whReseller = warehouseId !== null ? 'AND st_r.warehouse_id = ?' : '';
+    const [resRows] = await db.query(
+      `SELECT p.id, p.name, p.manufacturer, p.product_code, p.image,
+         r.id AS reseller_id, r.name AS reseller_name,
+         SUM(roi.quantity) AS taken_qty,
+         COALESCE(st.stock, 0) AS total_stock
+       FROM reseller_operation_items roi
+       JOIN reseller_operations ro ON ro.id = roi.operation_id
+       JOIN resellers r ON r.id = ro.reseller_id
+       JOIN products p ON p.id = roi.product_id
+       LEFT JOIN stores st_r ON st_r.id = ro.store_id
+       LEFT JOIN (
+         SELECT product_id, SUM(total_pieces) AS stock
+         FROM warehouse_stock ${whStock}
+         GROUP BY product_id
+       ) st ON st.product_id = p.id
+       WHERE ro.type = 'RECEIPT' AND p.status = 1
+         AND ro.date >= ? AND ro.date < ? ${whReseller}
+       GROUP BY p.id, r.id`,
+      [...wp, from, to, ...wp]
+    );
+
+    const byProduct = new Map();
+    for (const r of resRows) {
+      let p = byProduct.get(r.id);
+      if (!p) {
+        p = {
+          id: r.id,
+          name: r.name,
+          manufacturer: r.manufacturer,
+          product_code: r.product_code,
+          image: r.image,
+          taken_qty: 0,
+          total_stock: round3(Number(r.total_stock)),
+          resellers: [],
+        };
+        byProduct.set(r.id, p);
+      }
+      const qty = Number(r.taken_qty);
+      p.taken_qty += qty;
+      p.resellers.push({ id: r.reseller_id, name: r.reseller_name, quantity: round3(qty) });
+    }
+    const fromResellers = [...byProduct.values()]
+      .map((p) => ({ ...p, taken_qty: round3(p.taken_qty), shortage: round3(p.taken_qty - p.total_stock) }))
+      .filter((p) => p.shortage > 0)
+      .sort((a, b) => b.taken_qty - a.taken_qty || a.name.localeCompare(b.name));
+
+    // Earliest reseller receipt: before it there is no data, the page says so
+    const [[{ reseller_data_from }]] = await db.query(
+      "SELECT MIN(date) AS reseller_data_from FROM reseller_operations WHERE type = 'RECEIPT'"
+    );
+
+    res.json({ period: { from, to: lastDay }, items, from_resellers: fromResellers, reseller_data_from });
   } catch (error) {
     console.error('Get purchase forecast error:', error);
     res.status(500).json({ error: 'Server error' });
@@ -2772,6 +2827,103 @@ app.post('/api/retail-debtors', authMiddleware, async (req, res) => {
     }
   } catch (error) {
     console.error('Create retail debtor error:', error);
+    res.status(500).json({ error: 'Server error' });
+  }
+});
+
+// GET /api/retail-debtors/history?store_id=&from=YYYY-MM-DD&to=YYYY-MM-DD
+// History of retail debts, including clients who already paid everything off.
+// clients: everyone with an operation in the period (period totals + current overall balance)
+// operations: every debt / payment / return in the period, newest first
+// Must stay above /api/retail-debtors/:id so "history" is not taken as an id.
+app.get('/api/retail-debtors/history', authMiddleware, async (req, res) => {
+  try {
+    const isDate = (v) => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v);
+    const from = isDate(req.query.from) ? req.query.from : null;
+    const to = isDate(req.query.to) ? req.query.to : null;
+
+    let storeId = null;
+    if (req.user.role !== 'ADMIN') {
+      storeId = req.userStoreId;
+    } else if (req.query.store_id) {
+      storeId = Number(req.query.store_id);
+      if (!Number.isInteger(storeId)) {
+        return res.status(400).json({ error: 'Invalid store_id' });
+      }
+    }
+
+    // Period condition on retail_operations.created_at (`to` is inclusive)
+    const periodParts = [];
+    const periodParams = [];
+    if (from) { periodParts.push('ro.created_at >= ?'); periodParams.push(from); }
+    if (to) { periodParts.push('ro.created_at < DATE_ADD(?, INTERVAL 1 DAY)'); periodParams.push(to); }
+    const inPeriod = periodParts.length ? `(${periodParts.join(' AND ')})` : '1';
+
+    const storeWhere = storeId !== null ? 'WHERE rd.store_id = ?' : '';
+    const storeParams = storeId !== null ? [storeId] : [];
+
+    const [clients] = await db.query(`
+      SELECT
+        MIN(rd.id) AS id,
+        rd.customer_name,
+        rd.phone,
+        rd.store_id,
+        MAX(rd.is_blacklisted) AS is_blacklisted,
+        SUM(CASE WHEN ro.in_period = 1 AND ro.type = 'DEBT' THEN ro.amount ELSE 0 END) AS period_debt,
+        SUM(CASE WHEN ro.in_period = 1 AND ro.type IN ('PAYMENT','RETURN') THEN ro.amount ELSE 0 END) AS period_paid,
+        SUM(CASE WHEN ro.type = 'DEBT' THEN ro.amount ELSE 0 END) AS total_debt,
+        SUM(CASE WHEN ro.type IN ('PAYMENT','RETURN') THEN ro.amount ELSE 0 END) AS total_paid,
+        MAX(CASE WHEN ro.in_period = 1 THEN ro.created_at END) AS last_operation_at
+      FROM retail_debtors rd
+      JOIN (
+        SELECT ro.*, CASE WHEN ${inPeriod} THEN 1 ELSE 0 END AS in_period
+        FROM retail_operations ro
+      ) ro ON ro.retail_debtor_id = rd.id
+      ${storeWhere}
+      GROUP BY rd.customer_name, rd.phone, rd.store_id
+      HAVING last_operation_at IS NOT NULL
+      ORDER BY last_operation_at DESC
+    `, [...periodParams, ...storeParams]);
+
+    const opsWhere = [inPeriod];
+    if (storeId !== null) opsWhere.push('rd.store_id = ?');
+    const [operations] = await db.query(`
+      SELECT
+        ro.id,
+        ro.retail_debtor_id,
+        rd.customer_name,
+        rd.phone,
+        ro.type,
+        ro.amount,
+        ro.description,
+        ro.created_at,
+        ro.sale_id
+      FROM retail_operations ro
+      JOIN retail_debtors rd ON rd.id = ro.retail_debtor_id
+      WHERE ${opsWhere.join(' AND ')}
+      ORDER BY ro.created_at DESC, ro.id DESC
+    `, [...periodParams, ...storeParams]);
+
+    const round2 = (n) => Math.round(Number(n) * 100) / 100;
+    res.json({
+      clients: clients.map((c) => {
+        const balance = round2(Number(c.total_debt) - Number(c.total_paid));
+        return {
+          id: c.id,
+          customer_name: c.customer_name,
+          phone: c.phone,
+          is_blacklisted: c.is_blacklisted ? 1 : 0,
+          period_debt: round2(c.period_debt),
+          period_paid: round2(c.period_paid),
+          remaining_balance: balance,
+          is_paid_off: balance <= 0,
+          last_operation_at: c.last_operation_at,
+        };
+      }),
+      operations: operations.map((o) => ({ ...o, amount: round2(o.amount) })),
+    });
+  } catch (error) {
+    console.error('Get retail debt history error:', error);
     res.status(500).json({ error: 'Server error' });
   }
 });
