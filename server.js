@@ -3984,6 +3984,15 @@ const getIncomeChartItems = async (p, storeId) => {
      GROUP BY bucket`,
     [p.keyFormat, storeId, storeId, p.start, p.end]
   );
+  // Retail cash returns (no customer, no retail debtor): money given back from the till
+  const [cashReturnRows] = await db.query(
+    `SELECT DATE_FORMAT(created_at, ?) AS bucket, SUM(total_amount) AS amount
+     FROM returns
+     WHERE (? IS NULL OR store_id = ?) AND customer_id IS NULL AND retail_debtor_id IS NULL
+       AND created_at >= ? AND created_at < ?
+     GROUP BY bucket`,
+    [p.keyFormat, storeId, storeId, p.start, p.end]
+  );
 
   const byBucket = new Map(
     p.buckets.map((key) => [key, { key, cash: 0, debt_payments: 0, cash_count: 0, payments_count: 0 }])
@@ -3996,6 +4005,10 @@ const getIncomeChartItems = async (p, storeId) => {
     const b = byBucket.get(r.bucket);
     if (b) { b.debt_payments += Number(r.amount); b.payments_count += Number(r.cnt); }
   }
+  for (const r of cashReturnRows) {
+    const b = byBucket.get(r.bucket);
+    if (b) b.cash -= Number(r.amount);
+  }
   return [...byBucket.values()].map((b) => ({
     ...b,
     cash: round2(b.cash),
@@ -4007,7 +4020,7 @@ const getIncomeChartItems = async (p, storeId) => {
 // GET /api/sales/statistics?year=&month=&store_id=&mode=sales|income  (admin only)
 // mode=sales (default) — turnover: every sale by its total_amount, split into paid at once and sold on debt;
 //                        returns of the period are reported separately and subtracted in totals.net.
-// mode=income          — money received: cash sales + debt payments (same numbers as the store chart).
+// mode=income          — money received: cash sales − retail cash returns + debt payments (same numbers as the store chart).
 // Items always have the same shape: key, first, second, total, first_count, second_count.
 app.get('/api/sales/statistics', authMiddleware, async (req, res) => {
   try {
@@ -5210,7 +5223,7 @@ app.get('/api/stores/:id/financial-summary', authMiddleware, async (req, res) =>
 
 // GET /api/stores/:id/income-chart?month=&year=
 // Money actually received by the store, for the sales chart:
-//   cash — sales paid at once (payment_status = 'PAID', any customer)
+//   cash — sales paid at once (payment_status = 'PAID', any customer) minus retail cash returns
 //   debt_payments — payments of debts for goods: registered customers (customer_operations PAYMENT)
 //                   and retail debtors (retail_operations PAYMENT)
 // Reseller operations are not included. With month → one bucket per day, otherwise per month of the year.
