@@ -631,6 +631,58 @@ const UNIT_COST_SQL = `
   WHERE cost_somoni IS NOT NULL AND total_pieces > 0
   GROUP BY product_id`;
 
+// product_id → unit cost (somoni), from UNIT_COST_SQL
+const getUnitCostMap = async () => {
+  const [rows] = await db.query(UNIT_COST_SQL);
+  return new Map(rows.map((r) => [r.product_id, Number(r.unit_cost) || 0]));
+};
+
+// Profit of a period: (sales − returns) by product minus sold quantity × unit cost.
+// range = { start, end } or null for all time; storeId = null → all stores.
+// Products without a known cost are left out of revenue and cost, so profit % stays correct.
+const getPeriodProfit = async (range, storeId, unitCost) => {
+  const cond = (dateCol, storeCol) => {
+    const parts = [];
+    const params = [];
+    if (range) { parts.push(` AND ${dateCol} >= ? AND ${dateCol} < ?`); params.push(range.start, range.end); }
+    if (storeId) { parts.push(` AND ${storeCol} = ?`); params.push(storeId); }
+    return [parts.join(''), params];
+  };
+  const [iw, ip] = cond('s.created_at', 's.store_id');
+  const [soldRows] = await db.query(
+    `SELECT si.product_id, SUM(si.quantity) AS qty, SUM(si.total_price) AS revenue
+     FROM sale_items si JOIN sales s ON s.id = si.sale_id WHERE 1=1${iw} GROUP BY si.product_id`,
+    ip
+  );
+  const [xw, xp] = cond('r.created_at', 'r.store_id');
+  const [returnedRows] = await db.query(
+    `SELECT ri.product_id, SUM(ri.quantity) AS qty, SUM(ri.total_price) AS amount
+     FROM return_items ri JOIN returns r ON r.id = ri.return_id WHERE 1=1${xw} GROUP BY ri.product_id`,
+    xp
+  );
+  const num = (v) => Number(v) || 0;
+  const byProduct = new Map();
+  for (const r of soldRows) byProduct.set(r.product_id, { qty: num(r.qty), revenue: num(r.revenue) });
+  for (const r of returnedRows) {
+    const b = byProduct.get(r.product_id) || { qty: 0, revenue: 0 };
+    b.qty -= num(r.qty);
+    b.revenue -= num(r.amount);
+    byProduct.set(r.product_id, b);
+  }
+  const profit = { revenue: 0, cost: 0, profit: 0, products_without_cost: 0 };
+  for (const [productId, b] of byProduct) {
+    const c = unitCost.get(productId);
+    if (c === undefined) {
+      if (b.qty !== 0) profit.products_without_cost += 1;
+      continue;
+    }
+    profit.revenue += b.revenue;
+    profit.cost += b.qty * c;
+  }
+  profit.profit = profit.revenue - profit.cost;
+  return profit;
+};
+
 // GET /api/products/statistics?from=YYYY-MM-DD&to=YYYY-MM-DD
 // Per-product stats for a period: received, sold, returned, revenue, profit. Stock is current.
 // Without from/to — all time. Admin only (shows purchase cost and profit).
@@ -4208,40 +4260,8 @@ app.get('/api/statistics/overview', authMiddleware, async (req, res) => {
     );
 
     // Profit of the period and stock value: per product, with the same unit cost as product statistics
-    const [costRows] = await db.query(UNIT_COST_SQL);
-    const unitCost = new Map(costRows.map((r) => [r.product_id, num(r.unit_cost)]));
-    const [iw, ip] = where(per('s.created_at'), eq('s.store_id', storeId));
-    const [soldRows] = await db.query(
-      `SELECT si.product_id, SUM(si.quantity) AS qty, SUM(si.total_price) AS revenue
-       FROM sale_items si JOIN sales s ON s.id = si.sale_id WHERE 1=1${iw} GROUP BY si.product_id`,
-      ip
-    );
-    const [xw, xp] = where(per('r.created_at'), eq('r.store_id', storeId));
-    const [returnedRows] = await db.query(
-      `SELECT ri.product_id, SUM(ri.quantity) AS qty, SUM(ri.total_price) AS amount
-       FROM return_items ri JOIN returns r ON r.id = ri.return_id WHERE 1=1${xw} GROUP BY ri.product_id`,
-      xp
-    );
-    const byProduct = new Map();
-    for (const r of soldRows) byProduct.set(r.product_id, { qty: num(r.qty), revenue: num(r.revenue) });
-    for (const r of returnedRows) {
-      const b = byProduct.get(r.product_id) || { qty: 0, revenue: 0 };
-      b.qty -= num(r.qty);
-      b.revenue -= num(r.amount);
-      byProduct.set(r.product_id, b);
-    }
-    const profit = { revenue: 0, cost: 0, profit: 0, products_without_cost: 0 };
-    for (const [productId, b] of byProduct) {
-      const c = unitCost.get(productId);
-      if (c === undefined) {
-        // Profit covers only products with a known cost, so profit % stays correct
-        if (b.qty !== 0) profit.products_without_cost += 1;
-        continue;
-      }
-      profit.revenue += b.revenue;
-      profit.cost += b.qty * c;
-    }
-    profit.profit = profit.revenue - profit.cost;
+    const unitCost = await getUnitCostMap();
+    const profit = await getPeriodProfit(p, storeId, unitCost);
 
     const [ww, wp] = where(eq('warehouse_id', storeId ? warehouseId : null));
     const [stockRows] = await db.query(
@@ -5085,136 +5105,148 @@ app.delete('/api/expenses/:id', authMiddleware, async (req, res) => {
   }
 });
 
-// GET /api/stores/:id/financial-summary
-// Get total sales (PAID/PAYMENT), total customer debts (DEBT), and total expenses for a specific store
+// ---- Store financial summary: same numbers as the income chart and the statistics overview ----
+
+// [start, end) from ?month=&year= of the financial summary; null = all time.
+// month without year → that month of the current year.
+const summaryRange = (query) => {
+  const monthRaw = parseInt(query.month, 10);
+  const month = monthRaw >= 1 && monthRaw <= 12 ? monthRaw : null;
+  const yearRaw = parseInt(query.year, 10);
+  const year = yearRaw > 0 ? yearRaw : (month ? new Date().getFullYear() : null);
+  if (!year) return null;
+  const pad = (n) => String(n).padStart(2, '0');
+  if (!month) return { start: `${year}-01-01`, end: `${year + 1}-01-01` };
+  return {
+    start: `${year}-${pad(month)}-01`,
+    end: month === 12 ? `${year + 1}-01-01` : `${year}-${pad(month + 1)}-01`,
+  };
+};
+
+// Money received per store in the range (null = all time), keyed by store_id.
+// cash − cash_returns + customer_payments + retail_payments is exactly the income chart total;
+// reseller_payments (PAYMENT_FROM_RESELLER) come on top and are not in the chart.
+const getStoresIncome = async (range) => {
+  const per = (col) => (range ? [` AND ${col} >= ? AND ${col} < ?`, [range.start, range.end]] : ['', []]);
+  const [sw, sp] = per('created_at');
+  const [cw, cp] = per('date');
+  const [ow, op] = per('ro.created_at');
+  const [cash] = await db.query(
+    `SELECT store_id, SUM(total_amount) AS amount FROM sales WHERE payment_status = 'PAID'${sw} GROUP BY store_id`, sp
+  );
+  const [cashReturns] = await db.query(
+    `SELECT store_id, SUM(total_amount) AS amount FROM returns
+     WHERE customer_id IS NULL AND retail_debtor_id IS NULL${sw} GROUP BY store_id`, sp
+  );
+  const [customerPay] = await db.query(
+    `SELECT store_id, SUM(sum) AS amount FROM customer_operations WHERE type = 'PAYMENT'${cw} GROUP BY store_id`, cp
+  );
+  const [retailPay] = await db.query(
+    `SELECT rd.store_id, SUM(ro.amount) AS amount
+     FROM retail_operations ro JOIN retail_debtors rd ON rd.id = ro.retail_debtor_id
+     WHERE ro.type = 'PAYMENT'${ow} GROUP BY rd.store_id`, op
+  );
+  const [resellerPay] = await db.query(
+    `SELECT store_id, SUM(sum) AS amount FROM reseller_operations WHERE type = 'PAYMENT_FROM_RESELLER'${cw} GROUP BY store_id`, cp
+  );
+  const result = new Map();
+  const get = (id) => {
+    if (!result.has(id)) {
+      result.set(id, { cash: 0, cash_returns: 0, customer_payments: 0, retail_payments: 0, reseller_payments: 0 });
+    }
+    return result.get(id);
+  };
+  const add = (rows, field) => rows.forEach((r) => { get(r.store_id)[field] += Number(r.amount) || 0; });
+  add(cash, 'cash');
+  add(cashReturns, 'cash_returns');
+  add(customerPay, 'customer_payments');
+  add(retailPay, 'retail_payments');
+  add(resellerPay, 'reseller_payments');
+  return result;
+};
+
+// Debts owed to us right now, keyed by store_id. Only positive balances count: an overpaid
+// retail debtor does not reduce what the others owe (same as the statistics overview and the debtor list).
+const getStoresDebts = async () => {
+  const [customers] = await db.query(
+    `SELECT store_id, SUM(-balance) AS amount FROM customers WHERE balance < 0 AND status = 1 GROUP BY store_id`
+  );
+  const [retail] = await db.query(
+    `SELECT store_id, SUM(bal) AS amount FROM (
+       SELECT rd.id, rd.store_id, SUM(CASE WHEN ro.type = 'DEBT' THEN ro.amount ELSE -ro.amount END) AS bal
+       FROM retail_debtors rd JOIN retail_operations ro ON ro.retail_debtor_id = rd.id
+       GROUP BY rd.id, rd.store_id HAVING bal > 0
+     ) x GROUP BY store_id`
+  );
+  const result = new Map();
+  const get = (id) => {
+    if (!result.has(id)) result.set(id, { customers: 0, retail: 0 });
+    return result.get(id);
+  };
+  customers.forEach((r) => { get(r.store_id).customers += Number(r.amount) || 0; });
+  retail.forEach((r) => { get(r.store_id).retail += Number(r.amount) || 0; });
+  return result;
+};
+
+// Expenses in the range, keyed by store_id
+const getStoresExpenses = async (range) => {
+  const [rows] = await db.query(
+    `SELECT store_id, SUM(amount) AS amount FROM expenses
+     WHERE status = 1${range ? ' AND expense_date >= ? AND expense_date < ?' : ''} GROUP BY store_id`,
+    range ? [range.start, range.end] : []
+  );
+  return new Map(rows.map((r) => [r.store_id, Number(r.amount) || 0]));
+};
+
+// One store's summary in the response shape the frontend already uses.
+// total_sales keeps its name for compatibility but is the money received (income).
+const storeSummary = (store, income, debts, expenses, profit) => {
+  const i = income || { cash: 0, cash_returns: 0, customer_payments: 0, retail_payments: 0, reseller_payments: 0 };
+  const d = debts || { customers: 0, retail: 0 };
+  const p = profit || { revenue: 0, cost: 0, profit: 0, products_without_cost: 0 };
+  const total = i.cash - i.cash_returns + i.customer_payments + i.retail_payments + i.reseller_payments;
+  const exp = expenses || 0;
+  return {
+    store_id: Number(store.id),
+    store_name: store.name,
+    total_sales: round2(total),
+    total_debts: round2(d.customers + d.retail),
+    total_expenses: round2(exp),
+    profit: round2(p.profit),
+    net_profit: round2(p.profit - exp),
+    products_without_cost: p.products_without_cost,
+    breakdown: {
+      cash_sales: round2(i.cash),
+      cash_returns: round2(i.cash_returns),
+      paid_debts: round2(i.customer_payments),
+      retail_debt_payments: round2(i.retail_payments),
+      reseller_sales: round2(i.reseller_payments),
+      customer_debt_balance: round2(d.customers),
+      retail_debt_balance: round2(d.retail),
+    },
+  };
+};
+
+// GET /api/stores/:id/financial-summary?month=&year=
+// total_sales — money received (income chart total + payments from resellers),
+// total_debts — owed to us right now, total_expenses, profit — as in the statistics overview,
+// net_profit = profit − expenses.
 app.get('/api/stores/:id/financial-summary', authMiddleware, async (req, res) => {
   try {
-    const { id: storeId } = req.params;
-    const { month, year } = req.query;
-
-    // Validate store exists
+    const storeId = Number(req.params.id);
+    if (!Number.isInteger(storeId)) {
+      return res.status(400).json({ error: 'Invalid store id' });
+    }
     const [storeResult] = await db.execute('SELECT id, name FROM stores WHERE id = ?', [storeId]);
     if (storeResult.length === 0) {
       return res.status(404).json({ error: 'Store not found' });
     }
-
-    const store = storeResult[0];
-
-    // Build date condition
-    let dateCondition = '';
-    const dateParams = [];
-
-    // Filter by month and year
-    if (month && year) {
-      // Filter by specific month and year
-      dateCondition = ' AND YEAR(date) = ? AND MONTH(date) = ?';
-      dateParams.push(parseInt(year, 10), parseInt(month, 10));
-    } else if (month) {
-      // Filter by month only (current year assumed)
-      dateCondition = ' AND MONTH(date) = ? AND YEAR(date) = YEAR(CURDATE())';
-      dateParams.push(parseInt(month, 10));
-    } else if (year) {
-      // Filter by year only
-      dateCondition = ' AND YEAR(date) = ?';
-      dateParams.push(parseInt(year, 10));
-    }
-    // If no filters, get all data
-
-    // Get cash sales from sales table (payment_status = 'PAID' and customer_id IS NULL)
-    const [cashSalesResult] = await db.execute(
-      `SELECT COALESCE(SUM(total_amount), 0) as cash_sales 
-       FROM sales 
-       WHERE store_id = ? AND payment_status = 'PAID' AND customer_id IS NULL${dateCondition.replace(/date/g, 'created_at')}`,
-      [storeId, ...dateParams]
-    );
-
-    // Get paid debts and customer payments from customer_operations (type IN ('PAID','PAYMENT'))
-    const [paidDebtsResult] = await db.execute(
-      `SELECT COALESCE(SUM(sum), 0) as paid_debts 
-       FROM customer_operations 
-       WHERE store_id = ? AND type IN ('PAID','PAYMENT')${dateCondition}`,
-      [storeId, ...dateParams]
-    );
-
-    // Get customer debt balances (negative balances = what customers owe)
-    const [customerDebtsResult] = await db.execute(
-      `SELECT COALESCE(SUM(CASE WHEN balance < 0 THEN ABS(balance) ELSE 0 END), 0) as customer_debt_balance 
-       FROM customers
-       WHERE store_id = ? AND status = 1`,
-      [storeId]
-    );
-
-    // Get retail debtor debt balances
-     const [retailDebtsResult] = await db.execute(
-      `SELECT COALESCE(SUM(
-        (SELECT COALESCE(SUM(CASE WHEN ro.type = 'DEBT' THEN ro.amount ELSE 0 END), 0) 
-         FROM retail_operations ro 
-         WHERE ro.retail_debtor_id = rd.id)
-        -
-        (SELECT COALESCE(SUM(CASE WHEN ro.type IN ('PAYMENT','RETURN') THEN ro.amount ELSE 0 END), 0) 
-         FROM retail_operations ro 
-         WHERE ro.retail_debtor_id = rd.id)
-       ), 0) as retail_debt_balance 
-       FROM retail_debtors rd 
-       WHERE rd.store_id = ? AND rd.id IN (SELECT DISTINCT retail_debtor_id FROM retail_operations)`
-     , [storeId]);
-
-    // Get reseller sales and payments for this store from reseller_operations
-    const [resellerSalesResult] = await db.execute(
-      `SELECT COALESCE(SUM(CASE WHEN type IN ('SALE', 'PAYMENT_FROM_RESELLER') THEN sum ELSE 0 END), 0) as reseller_sales 
-       FROM reseller_operations 
-       WHERE store_id = ? AND type IN ('SALE', 'PAYMENT_FROM_RESELLER')${dateCondition}`,
-      [storeId, ...dateParams]
-    );
-
-    // Calculate final values
-    const cashSales = parseFloat(cashSalesResult[0].cash_sales);
-    const paidDebts = parseFloat(paidDebtsResult[0].paid_debts);
-    const resellerSales = parseFloat(resellerSalesResult[0].reseller_sales);
-    const customerDebtBalance = parseFloat(customerDebtsResult[0].customer_debt_balance);
-    const retailDebtBalance = parseFloat(retailDebtsResult[0].retail_debt_balance);
-
-    // Apply correct business logic formulas
-    const totalSales = cashSales + paidDebts + resellerSales;  // Cash sales + paid debts/customer payments + reseller sales/payments
-    const totalDebts = customerDebtBalance + retailDebtBalance;  // Customer + retail debts
-
-    // Get total expenses - separate date filtering for expenses table
-    let expenseQuery = 'SELECT COALESCE(SUM(amount), 0) as total_expenses FROM expenses WHERE store_id = ? AND status = 1';
-    let expenseParams = [storeId];
-
-    if (month && year) {
-      // Filter by specific month and year
-      expenseQuery += ' AND YEAR(expense_date) = ? AND MONTH(expense_date) = ?';
-      expenseParams.push(parseInt(year, 10), parseInt(month, 10));
-    } else if (month) {
-      // Filter by month only (current year assumed)
-      expenseQuery += ' AND MONTH(expense_date) = ? AND YEAR(expense_date) = YEAR(CURDATE())';
-      expenseParams.push(parseInt(month, 10));
-    } else if (year) {
-      // Filter by year only
-      expenseQuery += ' AND YEAR(expense_date) = ?';
-      expenseParams.push(parseInt(year, 10));
-    }
-    // If no filters, get all data
-
-    const [expensesResult] = await db.execute(expenseQuery, expenseParams);
-
-    const totalExpenses = parseFloat(expensesResult[0].total_expenses);
-
-    res.json({
-      store_id: parseInt(storeId),
-      store_name: store.name,
-      total_sales: parseFloat(totalSales.toFixed(2)),
-      total_debts: parseFloat(totalDebts.toFixed(2)),
-      total_expenses: parseFloat(totalExpenses.toFixed(2)),
-      breakdown: {
-        cash_sales: parseFloat(cashSales.toFixed(2)),
-        paid_debts: parseFloat(paidDebts.toFixed(2)),
-        reseller_sales: parseFloat(resellerSales.toFixed(2)),
-        customer_debt_balance: parseFloat(customerDebtBalance.toFixed(2)),
-        retail_debt_balance: parseFloat(retailDebtBalance.toFixed(2))
-      }
-    });
+    const range = summaryRange(req.query);
+    const [income, debts, expenses, unitCost] = await Promise.all([
+      getStoresIncome(range), getStoresDebts(), getStoresExpenses(range), getUnitCostMap(),
+    ]);
+    const profit = await getPeriodProfit(range, storeId, unitCost);
+    res.json(storeSummary(storeResult[0], income.get(storeId), debts.get(storeId), expenses.get(storeId), profit));
   } catch (error) {
     console.error('Get store financial summary error:', error);
     res.status(500).json({ error: 'Server error' });
@@ -5258,173 +5290,23 @@ app.get('/api/stores/:id/income-chart', authMiddleware, async (req, res) => {
   }
 });
 
-// GET /api/stores/financial-summary
-// Get financial summary for ALL stores
+// GET /api/stores/financial-summary?month=&year=
+// The same summary as GET /api/stores/:id/financial-summary, for every store.
 app.get('/api/stores/financial-summary', authMiddleware, async (req, res) => {
   try {
-    const { month, year } = req.query;
-
-    // Build date condition
-    let dateCondition = '';
-    let salesDateCondition = '';
-    let resellerDateCondition = '';
-    const dateParams = [];
-
-    // Filter by month and year
-    if (month && year) {
-      // Filter by specific month and year
-      dateCondition = ' AND YEAR(co.date) = ? AND MONTH(co.date) = ?';
-      salesDateCondition = ' AND YEAR(s.created_at) = ? AND MONTH(s.created_at) = ?';
-      resellerDateCondition = ' AND YEAR(date) = ? AND MONTH(date) = ?';
-      dateParams.push(parseInt(year, 10), parseInt(month, 10));
-    } else if (month) {
-      // Filter by month only (current year assumed)
-      dateCondition = ' AND MONTH(co.date) = ? AND YEAR(co.date) = YEAR(CURDATE())';
-      salesDateCondition = ' AND MONTH(s.created_at) = ? AND YEAR(s.created_at) = YEAR(CURDATE())';
-      resellerDateCondition = ' AND MONTH(date) = ? AND YEAR(date) = YEAR(CURDATE())';
-      dateParams.push(parseInt(month, 10));
-    } else if (year) {
-      // Filter by year only
-      dateCondition = ' AND YEAR(co.date) = ?';
-      salesDateCondition = ' AND YEAR(s.created_at) = ?';
-      resellerDateCondition = ' AND YEAR(date) = ?';
-      dateParams.push(parseInt(year, 10));
+    const range = summaryRange(req.query);
+    const [[stores], income, debts, expenses, unitCost] = await Promise.all([
+      db.execute('SELECT id, name FROM stores ORDER BY name'),
+      getStoresIncome(range), getStoresDebts(), getStoresExpenses(range), getUnitCostMap(),
+    ]);
+    const storeStats = [];
+    for (const store of stores) {
+      const profit = await getPeriodProfit(range, store.id, unitCost);
+      storeStats.push(storeSummary(store, income.get(store.id), debts.get(store.id), expenses.get(store.id), profit));
     }
-    // If no filters, get all data
-
-    // Get all stores
-    const [storesResult] = await db.execute('SELECT id, name FROM stores ORDER BY name');
-
-    // Get cash sales per store (retail cash sales: payment_status = 'PAID' and customer_id IS NULL)
-    const [cashSalesResult] = await db.execute(
-      `SELECT s.store_id, COALESCE(SUM(s.total_amount), 0) as cash_sales
-       FROM sales s
-       WHERE s.payment_status = 'PAID' AND s.customer_id IS NULL${salesDateCondition}
-       GROUP BY s.store_id`,
-      dateParams
-    );
-
-    // Get paid debts and customer payments per store from customer_operations (type IN ('PAID','PAYMENT'))
-    const [paidDebtsResult] = await db.execute(
-      `SELECT store_id, COALESCE(SUM(sum), 0) as paid_debts
-       FROM customer_operations co
-       WHERE store_id IS NOT NULL AND type IN ('PAID','PAYMENT')${dateCondition}
-       GROUP BY store_id`,
-      dateParams
-    );
-
-    // Get customer debt balances per store (negative balances)
-    const [customerDebtsResult] = await db.execute(
-      `SELECT store_id, COALESCE(SUM(CASE WHEN balance < 0 THEN ABS(balance) ELSE 0 END), 0) as customer_debt_balance
-       FROM customers
-       WHERE store_id IS NOT NULL AND status = 1
-       GROUP BY store_id`
-    );
-
-    // Get retail debt balances per store by linking retail_operations to their debtor's store
-    // (mirrors the calculation in GET /api/stores/:id/financial-summary — must include operations
-    // with no sale_id, since debt payments are usually not linked to a specific sale)
-    const [retailDebtsResult] = await db.execute(
-      `SELECT rd.store_id, COALESCE(SUM(CASE WHEN ro.type = 'DEBT' THEN ro.amount ELSE 0 END) -
-                                 SUM(CASE WHEN ro.type IN ('PAYMENT','RETURN') THEN ro.amount ELSE 0 END), 0) as retail_debt_balance
-       FROM retail_operations ro
-       JOIN retail_debtors rd ON ro.retail_debtor_id = rd.id
-       WHERE rd.store_id IS NOT NULL
-       GROUP BY rd.store_id`
-    );
-
-    // Get reseller sales and payments per store from reseller_operations
-    const [resellerSalesResult] = await db.execute(
-      `SELECT store_id, COALESCE(SUM(CASE WHEN type IN ('SALE', 'PAYMENT_FROM_RESELLER') THEN sum ELSE 0 END), 0) as reseller_sales
-       FROM reseller_operations
-       WHERE store_id IS NOT NULL AND type IN ('SALE', 'PAYMENT_FROM_RESELLER')${resellerDateCondition}
-       GROUP BY store_id`,
-      dateParams
-    );
-
-    // Get expense data for all stores
-    let expenseQuery = `SELECT store_id, COALESCE(SUM(amount), 0) as total_expenses 
-                       FROM expenses 
-                       WHERE store_id IS NOT NULL AND status = 1`;
-    let expenseParams = [];
-
-    if (month && year) {
-      expenseQuery += ' AND YEAR(expense_date) = ? AND MONTH(expense_date) = ?';
-      expenseParams.push(parseInt(year, 10), parseInt(month, 10));
-    } else if (month) {
-      expenseQuery += ' AND MONTH(expense_date) = ? AND YEAR(expense_date) = YEAR(CURDATE())';
-      expenseParams.push(parseInt(month, 10));
-    } else if (year) {
-      expenseQuery += ' AND YEAR(expense_date) = ?';
-      expenseParams.push(parseInt(year, 10));
-    }
-
-    expenseQuery += ' GROUP BY store_id';
-    const [expensesResult] = await db.execute(expenseQuery, expenseParams);
-
-    // Create maps for quick lookup
-    const cashSalesMap = {};
-    cashSalesResult.forEach(row => {
-      cashSalesMap[row.store_id] = parseFloat(row.cash_sales);
-    });
-
-    const paidDebtsMap = {};
-    paidDebtsResult.forEach(row => {
-      paidDebtsMap[row.store_id] = parseFloat(row.paid_debts);
-    });
-
-    const customerDebtMap = {};
-    customerDebtsResult.forEach(row => {
-      customerDebtMap[row.store_id] = parseFloat(row.customer_debt_balance);
-    });
-
-    const retailDebtMap = {};
-    retailDebtsResult.forEach(row => {
-      retailDebtMap[row.store_id] = parseFloat(row.retail_debt_balance);
-    });
-
-    const expensesMap = {};
-    expensesResult.forEach(row => {
-      expensesMap[row.store_id] = parseFloat(row.total_expenses);
-    });
-
-    const resellerSalesMap = {};
-    resellerSalesResult.forEach(row => {
-      resellerSalesMap[row.store_id] = parseFloat(row.reseller_sales);
-    });
-
-    // Build response for all stores mirroring single-store output
-    const storeStats = storesResult.map(store => {
-      const storeId = store.id;
-      const cashSales = cashSalesMap[storeId] || 0;
-      const paidDebts = paidDebtsMap[storeId] || 0;
-      const resellerSales = resellerSalesMap[storeId] || 0;
-      const customerDebtBalance = customerDebtMap[storeId] || 0;
-      const retailDebtBalance = retailDebtMap[storeId] || 0;
-      const totalExpenses = expensesMap[storeId] || 0;
-
-      const totalSales = cashSales + paidDebts + resellerSales; // Cash sales + paid debts/payments + reseller sales/payments
-      const totalDebts = customerDebtBalance + retailDebtBalance;
-
-      return {
-        store_id: storeId,
-        store_name: store.name,
-        total_sales: parseFloat(totalSales.toFixed(2)),
-        total_debts: parseFloat(totalDebts.toFixed(2)),
-        total_expenses: parseFloat(totalExpenses.toFixed(2)),
-        breakdown: {
-          cash_sales: parseFloat(cashSales.toFixed(2)),
-          paid_debts: parseFloat(paidDebts.toFixed(2)),
-          reseller_sales: parseFloat(resellerSales.toFixed(2)),
-          customer_debt_balance: parseFloat(customerDebtBalance.toFixed(2)),
-          retail_debt_balance: parseFloat(retailDebtBalance.toFixed(2))
-        }
-      };
-    });
-
     res.json({
       stores: storeStats,
-      total_stores: storesResult.length
+      total_stores: stores.length,
     });
   } catch (error) {
     console.error('Get all stores financial summary error:', error);

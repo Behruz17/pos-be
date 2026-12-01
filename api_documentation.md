@@ -2275,14 +2275,13 @@
 - `stores` - Массив с данными по каждому магазину
   - `store_id` - ID магазина
   - `store_name` - Название магазина
-  - `total_sales` - Общая сумма продаж = cash sales + (оплаты по долгам и продажи клиентов) (соответствует логике `/api/stores/:id/financial-summary`)
-  - `total_debts` - Общая сумма долгов = долги - оплаты
-  - `total_expenses` - Общая сумма расходов
-  - `breakdown` - Объект с детализацией по составляющим:
-    - `cash_sales` - Продажи наличными (розничные, `sales.payment_status = 'PAID'` и `customer_id IS NULL`)
-    - `paid_debts` - Оплаты по долгам/погашения (`customer_operations.type IN ('PAID','PAYMENT')`)
-    - `customer_debt_balance` - Баланс долгов клиентов (сумма отрицательных балансов в `customers`)
-    - `retail_debt_balance` - Баланс розничных должников (агрегат по `retail_operations` связанный с `sales`)
+  - `total_sales` - Поступило денег за период = продажи с оплатой сразу (`sales.payment_status = 'PAID'`, розница и клиенты) − наличные розничные возвраты + оплаты долгов клиентов (`customer_operations PAYMENT`) + оплаты розничных должников (`retail_operations PAYMENT`) + оплаты от реселлеров (`PAYMENT_FROM_RESELLER`). Без реселлеров совпадает с графиком дохода магазина. Имя поля оставлено для совместимости.
+  - `total_debts` - Долги нам на сегодня (не зависит от периода): клиенты с отрицательным балансом + розничные должники с положительным остатком (переплаты не вычитаются). Совпадает с `/api/statistics/overview`.
+  - `total_expenses` - Расходы за период
+  - `profit` - Прибыль за период, как в `/api/statistics/overview`: (продажи − возвраты) − себестоимость
+  - `net_profit` - `profit` − `total_expenses`
+  - `products_without_cost` - Сколько проданных товаров без себестоимости (не вошли в прибыль)
+  - `breakdown` - `cash_sales`, `cash_returns`, `paid_debts` (оплаты клиентов), `retail_debt_payments`, `reseller_sales` (оплаты от реселлеров), `customer_debt_balance`, `retail_debt_balance`
 - `total_stores` - Общее количество магазинов в системе
 
 ### GET /api/stores/:id/financial-summary
@@ -2320,9 +2319,13 @@
 **Поля ответа:**
 - `store_id` - ID магазина
 - `store_name` - Название магазина
-- `total_sales` - Общая сумма продаж = (оплаты+продажи) - долги (из customer_operations)
-- `total_debts` - Общая сумма долгов (из customer_operations)
-- `total_expenses` - Общая сумма расходов
+- `total_sales` - Поступило денег за период = продажи с оплатой сразу (`sales.payment_status = 'PAID'`, розница и клиенты) − наличные розничные возвраты + оплаты долгов клиентов (`customer_operations PAYMENT`) + оплаты розничных должников (`retail_operations PAYMENT`) + оплаты от реселлеров (`PAYMENT_FROM_RESELLER`). Без реселлеров совпадает с графиком дохода магазина. Имя поля оставлено для совместимости.
+- `total_debts` - Долги нам на сегодня (не зависит от периода): клиенты с отрицательным балансом + розничные должники с положительным остатком (переплаты не вычитаются). Совпадает с `/api/statistics/overview`.
+- `total_expenses` - Расходы за период
+- `profit` - Прибыль за период, как в `/api/statistics/overview`: (продажи − возвраты) − себестоимость
+- `net_profit` - `profit` − `total_expenses`
+- `products_without_cost` - Сколько проданных товаров без себестоимости (не вошли в прибыль)
+- `breakdown` - `cash_sales`, `cash_returns`, `paid_debts` (оплаты клиентов), `retail_debt_payments`, `reseller_sales` (оплаты от реселлеров), `customer_debt_balance`, `retail_debt_balance`
 **Ответ (магазин не найден):**
 ```json
 {
