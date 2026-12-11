@@ -637,6 +637,17 @@ const getUnitCostMap = async () => {
   return new Map(rows.map((r) => [r.product_id, Number(r.unit_cost) || 0]));
 };
 
+// Retail debtor balances, one row per person as in GET /api/retail-debtors: a person is
+// customer_name + phone + store (each debt creates its own retail_debtors row, payments go to
+// the first one). bal = DEBT − (PAYMENT + RETURN). `extra` is " AND ..." conditions on rd.
+const RETAIL_DEBTOR_BALANCES_SQL = (extra) => `
+  SELECT rd.store_id,
+    SUM(CASE WHEN ro.type = 'DEBT' THEN ro.amount ELSE 0 END) -
+    SUM(CASE WHEN ro.type IN ('PAYMENT', 'RETURN') THEN ro.amount ELSE 0 END) AS bal
+  FROM retail_debtors rd JOIN retail_operations ro ON ro.retail_debtor_id = rd.id
+  WHERE 1=1${extra}
+  GROUP BY rd.customer_name, rd.phone, rd.store_id`;
+
 // PROFIT RULES (owner's decision, 2026-12-12)
 // "New" receipts are those with both rates set (from receipt #153, 2026-11-16 on): their cost is right.
 // Older receipts store the purchase price in the supplier's currency without a rate, so their cost
@@ -4331,12 +4342,7 @@ app.get('/api/statistics/overview', authMiddleware, async (req, res) => {
     );
     const [tw, tp] = where(eq('rd.store_id', storeId));
     const [[retailDebt]] = await db.query(
-      `SELECT COUNT(*) AS cnt, COALESCE(SUM(bal), 0) AS amount FROM (
-         SELECT rd.id, SUM(CASE WHEN ro.type = 'DEBT' THEN ro.amount ELSE -ro.amount END) AS bal
-         FROM retail_debtors rd JOIN retail_operations ro ON ro.retail_debtor_id = rd.id
-         WHERE 1=1${tw}
-         GROUP BY rd.id HAVING bal > 0
-       ) x`,
+      `SELECT COUNT(*) AS cnt, COALESCE(SUM(bal), 0) AS amount FROM (${RETAIL_DEBTOR_BALANCES_SQL(tw)}) x WHERE bal > 0`,
       tp
     );
 
@@ -5280,11 +5286,7 @@ const getStoresDebts = async () => {
     `SELECT store_id, SUM(-balance) AS amount FROM customers WHERE balance < 0 AND status = 1 GROUP BY store_id`
   );
   const [retail] = await db.query(
-    `SELECT store_id, SUM(bal) AS amount FROM (
-       SELECT rd.id, rd.store_id, SUM(CASE WHEN ro.type = 'DEBT' THEN ro.amount ELSE -ro.amount END) AS bal
-       FROM retail_debtors rd JOIN retail_operations ro ON ro.retail_debtor_id = rd.id
-       GROUP BY rd.id, rd.store_id HAVING bal > 0
-     ) x GROUP BY store_id`
+    `SELECT store_id, SUM(bal) AS amount FROM (${RETAIL_DEBTOR_BALANCES_SQL('')}) x WHERE bal > 0 GROUP BY store_id`
   );
   const result = new Map();
   const get = (id) => {
