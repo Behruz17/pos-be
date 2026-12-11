@@ -646,7 +646,8 @@ const getUnitCostMap = async () => {
 //   sold below P      → profit 0.
 // A sale uses the new cost if the product already had a new receipt at the sale's time,
 // otherwise the old rule. Returns are counted the same way, with a minus.
-const NEW_RECEIPT_SQL = 'sr.rate_to_usd > 0 AND sr.usd_to_somoni > 0';
+// COALESCE: old receipts have NULL rates, and NOT (NULL > 0 ...) would be NULL, not true
+const NEW_RECEIPT_SQL = '(COALESCE(sr.rate_to_usd, 0) > 0 AND COALESCE(sr.usd_to_somoni, 0) > 0)';
 const OLD_RULE_COST_SHARE = 0.75;
 
 // { oldPrice: product_id → P, newCost: product_id → unit cost in somoni from new receipts }
