@@ -4147,7 +4147,7 @@ app.get('/api/sales/statistics', authMiddleware, async (req, res) => {
 });
 
 // GET /api/statistics/overview?year=&month=&store_id=  (admin only)
-// year=all → all time. Period figures: receipts, sales, returns, debt sales (карз), payments, profit.
+// year=all → all time. Period figures: receipts, sales, returns, debt sales (карз), payments, profit, expenses.
 // Current figures (ignore the period): debts owed to us, what we owe suppliers and delivery drivers, stock value.
 // store_id filters sales, returns, customer payments and debts by store; receipts and stock by the store's
 // warehouse. Suppliers and drivers are company-wide and ignore store_id.
@@ -4277,6 +4277,13 @@ app.get('/api/statistics/overview', authMiddleware, async (req, res) => {
       else stock.value += pieces * c;
     }
 
+    // Expenses of the period (somoni), by store when one is selected
+    const [ew, ep] = where(per('expense_date'), eq('store_id', storeId));
+    const [[exp]] = await db.query(
+      `SELECT COUNT(*) AS cnt, COALESCE(SUM(amount), 0) AS amount FROM expenses WHERE status = 1${ew}`,
+      ep
+    );
+
     const debtAmount = debtRows.reduce((s, r) => s + num(r.amount), 0);
     res.json({
       year: p ? p.year : null,
@@ -4328,6 +4335,11 @@ app.get('/api/statistics/overview', authMiddleware, async (req, res) => {
         profit: round2(profit.profit),
         percent: profit.cost > 0 ? round2((profit.profit / profit.cost) * 100) : null,
         products_without_cost: profit.products_without_cost,
+      },
+      expenses: {
+        count: num(exp.cnt),
+        amount: round2(num(exp.amount)),
+        net_profit: round2(profit.profit - num(exp.amount)),
       },
       stock: {
         value: round2(stock.value),
