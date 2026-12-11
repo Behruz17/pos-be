@@ -637,47 +637,126 @@ const getUnitCostMap = async () => {
   return new Map(rows.map((r) => [r.product_id, Number(r.unit_cost) || 0]));
 };
 
-// Profit of a period: (sales − returns) by product minus sold quantity × unit cost.
-// range = { start, end } or null for all time; storeId = null → all stores.
-// Products without a known cost are left out of revenue and cost, so profit % stays correct.
-const getPeriodProfit = async (range, storeId, unitCost) => {
-  const cond = (dateCol, storeCol) => {
+// PROFIT RULES (owner's decision, 2026-12-12)
+// "New" receipts are those with both rates set (from receipt #153, 2026-11-16 on): their cost is right.
+// Older receipts store the purchase price in the supplier's currency without a rate, so their cost
+// is unusable. For goods from old receipts the owner's rule is used instead, with
+// P = the selling price from the old receipts (average by pieces):
+//   sold at P or more → profit = amount − 75% of P (25% of P plus everything above P);
+//   sold below P      → profit 0.
+// A sale uses the new cost if the product already had a new receipt at the sale's time,
+// otherwise the old rule. Returns are counted the same way, with a minus.
+const NEW_RECEIPT_SQL = 'sr.rate_to_usd > 0 AND sr.usd_to_somoni > 0';
+const OLD_RULE_COST_SHARE = 0.75;
+
+// { oldPrice: product_id → P, newCost: product_id → unit cost in somoni from new receipts }
+const getProfitRules = async () => {
+  const [[oldRows], [newRows]] = await Promise.all([
+    db.query(
+      `SELECT sri.product_id, SUM(sri.selling_price * sri.total_pieces) / SUM(sri.total_pieces) AS price
+       FROM stock_receipt_items sri JOIN stock_receipts sr ON sr.id = sri.receipt_id
+       WHERE NOT (${NEW_RECEIPT_SQL}) AND sri.selling_price > 0 AND sri.total_pieces > 0
+       GROUP BY sri.product_id`
+    ),
+    db.query(
+      `SELECT product_id, SUM(cost_somoni * total_pieces) / SUM(total_pieces) AS unit_cost
+       FROM (
+         SELECT sri.product_id, sri.total_pieces, ${RECEIPT_ITEM_COST_SQL} AS cost_somoni
+         FROM stock_receipt_items sri JOIN stock_receipts sr ON sr.id = sri.receipt_id
+         WHERE ${NEW_RECEIPT_SQL}
+       ) c
+       WHERE cost_somoni IS NOT NULL AND total_pieces > 0
+       GROUP BY product_id`
+    ),
+  ]);
+  return {
+    oldPrice: new Map(oldRows.map((r) => [r.product_id, Number(r.price) || 0])),
+    newCost: new Map(newRows.map((r) => [r.product_id, Number(r.unit_cost) || 0])),
+  };
+};
+
+// Unit cost shown for a product: from new receipts, otherwise 75% of the old selling price
+const ruleUnitCost = (rules, productId) => {
+  if (rules.newCost.has(productId)) return rules.newCost.get(productId);
+  if (rules.oldPrice.has(productId)) return rules.oldPrice.get(productId) * OLD_RULE_COST_SHARE;
+  return undefined;
+};
+
+// Per product for a period: { qty, revenue, cost, profit, known } with sales minus returns.
+// known = false → no cost for the product: its revenue is kept but cost and profit are 0.
+// range = { start, end } (end exclusive, either may be null) or null for all time; storeId = null → all stores.
+const getProfitByProduct = async (range, storeId, rules) => {
+  const firstNewSql = `SELECT sri.product_id, MIN(sr.created_at) AS first_at
+    FROM stock_receipt_items sri JOIN stock_receipts sr ON sr.id = sri.receipt_id
+    WHERE ${NEW_RECEIPT_SQL} GROUP BY sri.product_id`;
+  const lines = (items, head, idCol) => {
     const parts = [];
     const params = [];
-    if (range) { parts.push(` AND ${dateCol} >= ? AND ${dateCol} < ?`); params.push(range.start, range.end); }
-    if (storeId) { parts.push(` AND ${storeCol} = ?`); params.push(storeId); }
-    return [parts.join(''), params];
+    if (range && range.start) { parts.push(` AND ${head}.created_at >= ?`); params.push(range.start); }
+    if (range && range.end) { parts.push(` AND ${head}.created_at < ?`); params.push(range.end); }
+    if (storeId) { parts.push(` AND ${head}.store_id = ?`); params.push(storeId); }
+    return db.query(
+      `SELECT x.product_id, x.unit_price,
+         (nr.first_at IS NOT NULL AND ${head}.created_at >= nr.first_at) AS is_new,
+         SUM(x.quantity) AS qty, SUM(x.total_price) AS amount
+       FROM ${items} x JOIN ${head === 's' ? 'sales' : 'returns'} ${head} ON ${head}.id = x.${idCol}
+       LEFT JOIN (${firstNewSql}) nr ON nr.product_id = x.product_id
+       WHERE 1=1${parts.join('')}
+       GROUP BY x.product_id, x.unit_price, is_new`,
+      params
+    );
   };
-  const [iw, ip] = cond('s.created_at', 's.store_id');
-  const [soldRows] = await db.query(
-    `SELECT si.product_id, SUM(si.quantity) AS qty, SUM(si.total_price) AS revenue
-     FROM sale_items si JOIN sales s ON s.id = si.sale_id WHERE 1=1${iw} GROUP BY si.product_id`,
-    ip
-  );
-  const [xw, xp] = cond('r.created_at', 'r.store_id');
-  const [returnedRows] = await db.query(
-    `SELECT ri.product_id, SUM(ri.quantity) AS qty, SUM(ri.total_price) AS amount
-     FROM return_items ri JOIN returns r ON r.id = ri.return_id WHERE 1=1${xw} GROUP BY ri.product_id`,
-    xp
-  );
-  const num = (v) => Number(v) || 0;
-  const byProduct = new Map();
-  for (const r of soldRows) byProduct.set(r.product_id, { qty: num(r.qty), revenue: num(r.revenue) });
-  for (const r of returnedRows) {
-    const b = byProduct.get(r.product_id) || { qty: 0, revenue: 0 };
-    b.qty -= num(r.qty);
-    b.revenue -= num(r.amount);
-    byProduct.set(r.product_id, b);
+  const [[soldRows], [returnedRows]] = await Promise.all([
+    lines('sale_items', 's', 'sale_id'),
+    lines('return_items', 'r', 'return_id'),
+  ]);
+
+  const result = new Map();
+  const add = (row, sign) => {
+    const pid = row.product_id;
+    const qty = Number(row.qty) || 0;
+    const amount = Number(row.amount) || 0;
+    const price = Number(row.unit_price) || 0;
+    const b = result.get(pid) || { qty: 0, revenue: 0, cost: 0, profit: 0, known: true };
+    b.qty += sign * qty;
+    b.revenue += sign * amount;
+
+    const newCost = rules.newCost.get(pid);
+    const oldPrice = rules.oldPrice.get(pid);
+    let cost;
+    if ((Number(row.is_new) && newCost !== undefined) || (oldPrice === undefined && newCost !== undefined)) {
+      cost = qty * newCost;
+    } else if (oldPrice !== undefined) {
+      // Old rule: below the selling price there is no profit (cost = amount)
+      cost = price >= oldPrice - 0.005 ? qty * oldPrice * OLD_RULE_COST_SHARE : amount;
+    } else {
+      b.known = false;
+      cost = 0;
+    }
+    b.cost += sign * cost;
+    result.set(pid, b);
+  };
+  soldRows.forEach((r) => add(r, 1));
+  returnedRows.forEach((r) => add(r, -1));
+  for (const b of result.values()) {
+    if (!b.known) b.cost = 0;
+    b.profit = b.known ? b.revenue - b.cost : 0;
   }
+  return result;
+};
+
+// Profit of a period, summed over products (see PROFIT RULES above).
+// Products without a known cost are left out of revenue and cost, so profit % stays correct.
+const getPeriodProfit = async (range, storeId, rules) => {
+  const byProduct = await getProfitByProduct(range, storeId, rules);
   const profit = { revenue: 0, cost: 0, profit: 0, products_without_cost: 0 };
-  for (const [productId, b] of byProduct) {
-    const c = unitCost.get(productId);
-    if (c === undefined) {
+  for (const b of byProduct.values()) {
+    if (!b.known) {
       if (b.qty !== 0) profit.products_without_cost += 1;
       continue;
     }
     profit.revenue += b.revenue;
-    profit.cost += b.qty * c;
+    profit.cost += b.cost;
   }
   profit.profit = profit.revenue - profit.cost;
   return profit;
@@ -687,10 +766,8 @@ const getPeriodProfit = async (range, storeId, unitCost) => {
 // Per-product stats for a period: received, sold, returned, revenue, profit. Stock is current.
 // Without from/to — all time. Admin only (shows purchase cost and profit).
 //
-// Unit cost (somoni) = weighted average over ALL receipts of the product, using per receipt item:
-//   landed_cost (with delivery) → purchase_cost converted by the receipt's own rates →
-//   purchase_cost as is (old receipts without rates: the user already entered the cost there).
-// Receipts with no cost are skipped; if none are left, cost and profit are null ("—").
+// Cost and profit follow PROFIT RULES (see getProfitByProduct), the same as the statistics overview.
+// unit_cost: from new receipts, otherwise 75% of the old selling price. No cost → null ("—").
 app.get('/api/products/statistics', authMiddleware, async (req, res) => {
   try {
     if (req.user.role !== 'ADMIN') {
@@ -720,8 +797,7 @@ app.get('/api/products/statistics', authMiddleware, async (req, res) => {
          COALESCE(sl.sold_qty, 0) AS sold_qty,
          COALESCE(sl.revenue, 0) AS revenue,
          COALESCE(rt.returned_qty, 0) AS returned_qty,
-         COALESCE(rt.returned_amount, 0) AS returned_amount,
-         cost.unit_cost
+         COALESCE(rt.returned_amount, 0) AS returned_amount
        FROM products p
        LEFT JOIN (
          SELECT product_id, SUM(total_pieces) AS stock FROM warehouse_stock GROUP BY product_id
@@ -744,10 +820,22 @@ app.get('/api/products/statistics', authMiddleware, async (req, res) => {
          ${ret.where}
          GROUP BY ri.product_id
        ) rt ON rt.product_id = p.id
-       LEFT JOIN (${UNIT_COST_SQL}) cost ON cost.product_id = p.id
        WHERE p.status = 1 OR sl.sold_qty IS NOT NULL OR rc.received IS NOT NULL OR rt.returned_qty IS NOT NULL
        ORDER BY p.name`,
       [...rcp.params, ...sal.params, ...ret.params]
+    );
+
+    // Same period for the profit helper: end is the day after `to`
+    const nextDay = (d) => {
+      const t = new Date(`${d}T00:00:00Z`);
+      t.setUTCDate(t.getUTCDate() + 1);
+      return t.toISOString().slice(0, 10);
+    };
+    const rules = await getProfitRules();
+    const profitByProduct = await getProfitByProduct(
+      from || to ? { start: from, end: to ? nextDay(to) : null } : null,
+      null,
+      rules
     );
 
     const round2 = (n) => Math.round(n * 100) / 100;
@@ -758,8 +846,11 @@ app.get('/api/products/statistics', authMiddleware, async (req, res) => {
     const items = rows.map((r) => {
       const soldQty = Number(r.sold_qty) - Number(r.returned_qty);
       const revenue = Number(r.revenue) - Number(r.returned_amount);
-      const unitCost = r.unit_cost == null ? null : Number(r.unit_cost);
-      const cost = unitCost == null ? null : soldQty * unitCost;
+      const uc = ruleUnitCost(rules, r.id);
+      const unitCost = uc === undefined ? null : uc;
+      const pp = profitByProduct.get(r.id);
+      // Nothing sold in the period → cost 0 if the product has a cost, else unknown
+      const cost = pp ? (pp.known ? pp.cost : null) : (unitCost == null ? null : 0);
       const profit = cost == null ? null : revenue - cost;
       const profitPercent = cost && cost > 0 ? (profit / cost) * 100 : null;
 
@@ -857,6 +948,7 @@ app.get('/api/products/missing', authMiddleware, async (req, res) => {
 // GET /api/products/forecast?start_month=YYYY-MM&months=1..3&warehouse_id=
 // Purchase forecast: what sold in the same months last year (sales minus returns)
 // compared with current stock. Returns only products where stock is short.
+// include_zero_stock=1 also returns every active product with stock 0 or less (even if not sold).
 app.get('/api/products/forecast', authMiddleware, async (req, res) => {
   try {
     const startMonth = String(req.query.start_month || '');
@@ -879,6 +971,8 @@ app.get('/api/products/forecast', authMiddleware, async (req, res) => {
     const from = fmt(y - 1, m);
     const to = fmt(Math.floor(toIdx / 12), (toIdx % 12) + 1);
 
+    const includeZero = req.query.include_zero_stock === '1';
+
     const whSale = warehouseId !== null ? 'AND s.warehouse_id = ?' : '';
     const whRet = warehouseId !== null ? 'AND r.warehouse_id = ?' : '';
     const whStock = warehouseId !== null ? 'WHERE warehouse_id = ?' : '';
@@ -890,7 +984,7 @@ app.get('/api/products/forecast', authMiddleware, async (req, res) => {
          COALESCE(st.stock, 0) AS total_stock,
          last_supplier.supplier_id AS last_supplier_id
        FROM products p
-       JOIN (
+       ${includeZero ? 'LEFT JOIN' : 'JOIN'} (
          SELECT si.product_id, SUM(si.quantity) AS sold_qty
          FROM sale_items si JOIN sales s ON s.id = si.sale_id
          WHERE s.created_at >= ? AND s.created_at < ? ${whSale}
@@ -915,7 +1009,7 @@ app.get('/api/products/forecast', authMiddleware, async (req, res) => {
          WHERE sr.supplier_id IS NOT NULL
        ) last_supplier ON last_supplier.product_id = p.id AND last_supplier.rn = 1
        WHERE p.status = 1
-       HAVING sold_last_year > 0 AND sold_last_year > total_stock
+       HAVING (sold_last_year > 0 AND sold_last_year > total_stock)${includeZero ? ' OR total_stock <= 0' : ''}
        ORDER BY sold_last_year DESC, p.name`,
       [from, to, ...wp, from, to, ...wp, ...wp]
     );
@@ -932,7 +1026,7 @@ app.get('/api/products/forecast', authMiddleware, async (req, res) => {
         image: r.image,
         sold_last_year: sold,
         total_stock: stock,
-        shortage: round3(sold - stock),
+        shortage: round3(Math.max(sold - stock, 0)),
         last_supplier_id: r.last_supplier_id,
       };
     });
@@ -4260,8 +4354,9 @@ app.get('/api/statistics/overview', authMiddleware, async (req, res) => {
     );
 
     // Profit of the period and stock value: per product, with the same unit cost as product statistics
-    const unitCost = await getUnitCostMap();
-    const profit = await getPeriodProfit(p, storeId, unitCost);
+    // Stock value still uses the average cost over all receipts; profit uses PROFIT RULES
+    const [unitCost, rules] = await Promise.all([getUnitCostMap(), getProfitRules()]);
+    const profit = await getPeriodProfit(p, storeId, rules);
 
     const [ww, wp] = where(eq('warehouse_id', storeId ? warehouseId : null));
     const [stockRows] = await db.query(
@@ -5254,10 +5349,10 @@ app.get('/api/stores/:id/financial-summary', authMiddleware, async (req, res) =>
       return res.status(404).json({ error: 'Store not found' });
     }
     const range = summaryRange(req.query);
-    const [income, debts, expenses, unitCost] = await Promise.all([
-      getStoresIncome(range), getStoresDebts(), getStoresExpenses(range), getUnitCostMap(),
+    const [income, debts, expenses, rules] = await Promise.all([
+      getStoresIncome(range), getStoresDebts(), getStoresExpenses(range), getProfitRules(),
     ]);
-    const profit = await getPeriodProfit(range, storeId, unitCost);
+    const profit = await getPeriodProfit(range, storeId, rules);
     res.json(storeSummary(storeResult[0], income.get(storeId), debts.get(storeId), expenses.get(storeId), profit));
   } catch (error) {
     console.error('Get store financial summary error:', error);
@@ -5307,13 +5402,13 @@ app.get('/api/stores/:id/income-chart', authMiddleware, async (req, res) => {
 app.get('/api/stores/financial-summary', authMiddleware, async (req, res) => {
   try {
     const range = summaryRange(req.query);
-    const [[stores], income, debts, expenses, unitCost] = await Promise.all([
+    const [[stores], income, debts, expenses, rules] = await Promise.all([
       db.execute('SELECT id, name FROM stores ORDER BY name'),
-      getStoresIncome(range), getStoresDebts(), getStoresExpenses(range), getUnitCostMap(),
+      getStoresIncome(range), getStoresDebts(), getStoresExpenses(range), getProfitRules(),
     ]);
     const storeStats = [];
     for (const store of stores) {
-      const profit = await getPeriodProfit(range, store.id, unitCost);
+      const profit = await getPeriodProfit(range, store.id, rules);
       storeStats.push(storeSummary(store, income.get(store.id), debts.get(store.id), expenses.get(store.id), profit));
     }
     res.json({
