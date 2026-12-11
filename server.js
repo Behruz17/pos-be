@@ -619,6 +619,24 @@ const RECEIPT_ITEM_COST_SQL = `CASE
     ELSE sri.purchase_cost
   END`;
 
+// Cost of one receipt item line in US dollars (owner's decision 2026-12-12: "сделай как лучше").
+// Receipts with both rates: landed cost (with delivery) ÷ usd_to_somoni, else price ÷ rate_to_usd.
+// Older receipts have no somoni rate; their purchase_cost is in the supplier's currency:
+//   dollar → as is; yuan → ÷ the receipt's own rate_to_usd if it looks real (3..15), else ÷ 6.6;
+//   somoni → ÷ 9.35; no supplier (initial load, receipt #1) → treated as yuan, ÷ 6.6.
+// 6.6 ¥ and 9.35 смн per $ are the rates of the latest receipts. No delivery for old receipts.
+// Expects aliases sri, sr and sup (suppliers, LEFT JOIN on sr.supplier_id).
+const OLD_YUAN_PER_USD = 6.6;
+const OLD_SOMONI_PER_USD = 9.35;
+const RECEIPT_ITEM_USD_SQL = `CASE
+    WHEN COALESCE(sr.rate_to_usd, 0) > 0 AND COALESCE(sr.usd_to_somoni, 0) > 0 THEN
+      COALESCE(sri.landed_cost / sr.usd_to_somoni, sri.purchase_cost / sr.rate_to_usd)
+    WHEN sup.currency = 'dollar' THEN sri.purchase_cost
+    WHEN sup.currency = 'somoni' THEN sri.purchase_cost / ${OLD_SOMONI_PER_USD}
+    WHEN sup.currency = 'yuan' AND sr.rate_to_usd BETWEEN 3 AND 15 THEN sri.purchase_cost / sr.rate_to_usd
+    ELSE sri.purchase_cost / ${OLD_YUAN_PER_USD}
+  END`;
+
 // Unit cost per product (somoni): weighted average over ALL receipts of the product.
 // Columns: product_id, unit_cost. Receipt lines without cost are skipped.
 const UNIT_COST_SQL = `
@@ -4286,8 +4304,13 @@ app.get('/api/statistics/overview', authMiddleware, async (req, res) => {
     const [[rcp]] = await db.query(
       `SELECT COUNT(DISTINCT sr.id) AS cnt,
          SUM((${RECEIPT_ITEM_COST_SQL}) * sri.total_pieces) AS amount,
-         SUM(CASE WHEN (${RECEIPT_ITEM_COST_SQL}) IS NULL THEN 1 ELSE 0 END) AS lines_without_cost
+         SUM(CASE WHEN (${RECEIPT_ITEM_COST_SQL}) IS NULL THEN 1 ELSE 0 END) AS lines_without_cost,
+         SUM((${RECEIPT_ITEM_USD_SQL}) * sri.total_pieces) AS amount_usd,
+         SUM(CASE WHEN (${RECEIPT_ITEM_USD_SQL}) IS NULL THEN 1 ELSE 0 END) AS lines_without_cost_usd,
+         SUM(CASE WHEN COALESCE(sr.rate_to_usd, 0) > 0 AND COALESCE(sr.usd_to_somoni, 0) > 0 THEN 0
+                  ELSE (${RECEIPT_ITEM_USD_SQL}) * sri.total_pieces END) AS amount_usd_old
        FROM stock_receipt_items sri JOIN stock_receipts sr ON sr.id = sri.receipt_id
+       LEFT JOIN suppliers sup ON sup.id = sr.supplier_id
        WHERE 1=1${rw}`,
       rp
     );
@@ -4295,14 +4318,38 @@ app.get('/api/statistics/overview', authMiddleware, async (req, res) => {
     // Sales and returns of the period
     const [sw, sp] = where(per('created_at'), eq('store_id', storeId));
     const [salesRows] = await db.query(
-      `SELECT payment_status, COUNT(*) AS cnt, SUM(total_amount) AS amount FROM sales WHERE 1=1${sw} GROUP BY payment_status`,
+      `SELECT payment_status, customer_id IS NOT NULL AS is_customer, COUNT(*) AS cnt, SUM(total_amount) AS amount
+       FROM sales WHERE 1=1${sw} GROUP BY payment_status, is_customer`,
       sp
     );
-    const [[ret]] = await db.query(
-      `SELECT COUNT(*) AS cnt, COALESCE(SUM(total_amount), 0) AS amount FROM returns WHERE 1=1${sw}`,
+    const [retRows] = await db.query(
+      `SELECT customer_id IS NOT NULL AS is_customer, COUNT(*) AS cnt, COALESCE(SUM(total_amount), 0) AS amount
+       FROM returns WHERE 1=1${sw} GROUP BY is_customer`,
       sp
     );
-    const paid = salesRows.find((r) => r.payment_status === 'PAID') || {};
+    const ret = {
+      cnt: retRows.reduce((s, r) => s + num(r.cnt), 0),
+      amount: retRows.reduce((s, r) => s + num(r.amount), 0),
+    };
+    // Sales to registered customers vs retail (no customer), each minus its own returns
+    const channel = (isCustomer) => {
+      const sl = salesRows.filter((r) => Boolean(Number(r.is_customer)) === isCustomer);
+      const rt = retRows.filter((r) => Boolean(Number(r.is_customer)) === isCustomer);
+      const amount = sl.reduce((s, r) => s + num(r.amount), 0);
+      const returns = rt.reduce((s, r) => s + num(r.amount), 0);
+      return {
+        count: sl.reduce((s, r) => s + num(r.cnt), 0),
+        amount: round2(amount),
+        returns_count: rt.reduce((s, r) => s + num(r.cnt), 0),
+        returns_amount: round2(returns),
+        net: round2(amount - returns),
+      };
+    };
+    const paidRows = salesRows.filter((r) => r.payment_status === 'PAID');
+    const paid = {
+      cnt: paidRows.reduce((s, r) => s + num(r.cnt), 0),
+      amount: paidRows.reduce((s, r) => s + num(r.amount), 0),
+    };
     const debtRows = salesRows.filter((r) => r.payment_status !== 'PAID');
     const salesCount = salesRows.reduce((s, r) => s + num(r.cnt), 0);
     const salesAmount = salesRows.reduce((s, r) => s + num(r.amount), 0);
@@ -4395,6 +4442,11 @@ app.get('/api/statistics/overview', authMiddleware, async (req, res) => {
         count: num(rcp.cnt),
         amount: round2(num(rcp.amount)),
         lines_without_cost: num(rcp.lines_without_cost),
+        amount_usd: round2(num(rcp.amount_usd)),
+        lines_without_cost_usd: num(rcp.lines_without_cost_usd),
+        // Part of amount_usd from old receipts converted at the fixed rates above
+        amount_usd_old: round2(num(rcp.amount_usd_old)),
+        rates_old: { yuan_per_usd: OLD_YUAN_PER_USD, somoni_per_usd: OLD_SOMONI_PER_USD },
       },
       sales: {
         count: salesCount,
@@ -4406,6 +4458,8 @@ app.get('/api/statistics/overview', authMiddleware, async (req, res) => {
         returns_count: num(ret.cnt),
         returns_amount: round2(num(ret.amount)),
         net: round2(salesAmount - num(ret.amount)),
+        customers: channel(true),
+        retail: channel(false),
       },
       payments: {
         from_customers: {
